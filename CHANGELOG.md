@@ -23,9 +23,30 @@ All notable changes to UpdateGate are documented here. Versions come from
 - A tag-triggered release workflow checks the tag against `version.h`, rebuilds, and attaches both
   executables plus `SHA256SUMS` to the GitHub release.
 - README and README.fa corrected against measured behaviour: idle CPU and disk activity are not
-  zero, the task counter counts `schtasks` rows (27 rows / 17 unique tasks), restore requires a
-  valid `snapshot.ini`, the guard cadence is 30 s for services and 5 min for tasks, the policy
-  layer is ineffective on Windows 10/11, and unelevated `--status` undercounts tasks.
+  zero, the guard cadence is 30 s for services and 5 min for tasks, the policy layer is ineffective
+  on Windows 10/11, and unelevated `--status` undercounts tasks.
+- Version 1.1.0: the window and the installer are DPI-aware (logical layout, `WM_DPICHANGED`, hit
+  tests in the same coordinate space as the drawing).
+- The displayed mode is derived from measured state (`blocked` / `partial` / `allowed`) instead of
+  trusting `state.ini`; a partial gate is reported as partial, with reasons, in the window and in
+  the CLI exit code.
+- Restore no longer depends on one file: `snapshot.bak` is kept and used when `snapshot.ini` is
+  missing or corrupt, an incomplete snapshot is rejected, and with no usable snapshot the app
+  restores the Windows defaults and says so. `state.ini` / `status.ini` / `snapshot.ini` are written
+  atomically, and the mode is written last, after the changes are verified.
+- Uninstall restores updates first, verifies that `wuauserv` is no longer disabled, and only then
+  removes files and the service.
+- Tracked tasks now include `\Microsoft\Windows\InstallService\`; task counts are unique task
+  names, not `schtasks` rows, and the guard enumerates them once per pass.
+- Service start types are changed through the service manager only and verified with
+  `QueryServiceConfigW`; the guard registers restart-on-failure recovery actions.
+- Local privilege boundary: the install folder must be Administrators-only before the guard service
+  is registered, `C:\ProgramData\UpdateGate` is created with and verified against a protected
+  SYSTEM/Administrators DACL, task and service names restored from state are checked against a
+  strict allowlist, and the session-0 service process is stopped through the SCM instead of being
+  terminated.
+- `write_uninstall_entry` reports failures instead of dropping them; the Add/Remove Programs version
+  comes from `version.h`.
 
 ### Fixed
 

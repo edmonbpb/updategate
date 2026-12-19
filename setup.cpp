@@ -568,7 +568,7 @@ static void label(Graphics& g, const std::wstring& text, const RectF& r, float s
 static RectF card_rect(float w) { return R(24, 78, w - 48, 272); }
 static float inner_x() { return 24 + 22; }
 static float inner_w(float w) { return (w - 48) - 44; }
-static RectF chk_rect(float w, int i) { return RectF(24 + (w - 48) - 44, 172 + i * 46, 22, 22); }
+static RectF chk_rect(float w, int i) { return RectF(24 + (w - 48) - 44, 172.0f + (float)i * 46.0f, 22, 22); }
 
 static void draw_checkbox(Graphics& g, const RectF& r, bool on) {
     fill_round(g, r, 6 * g_scale, on ? k_green : k_card_alt, on ? Color(0, 0, 0, 0) : k_border);

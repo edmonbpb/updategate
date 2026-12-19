@@ -21,6 +21,10 @@ jobs:
         shell: cmd
         run: build_setup.bat
 
+      - name: Run the UI/ARP/confirmation harness
+        shell: cmd
+        run: tests\build_tests.bat
+
       - name: Smoke test the CLI
         shell: pwsh
         run: |

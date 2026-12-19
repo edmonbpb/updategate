@@ -3,8 +3,8 @@
 A small native Windows app that turns Windows Update on and off with a single click, and keeps the
 decision enforced in the background with a resident service.
 
-No telemetry and no third-party runtime: one C++ `.exe` (299 KiB as built here) plus a single-file
-installer (532 KiB) that carries the app, the icon and the uninstaller inside it. The app requests
+No telemetry and no third-party runtime: one C++ `.exe` (441 KiB as built here) plus a single-file
+installer (757 KiB) that carries the app, the icon and the uninstaller inside it. The app requests
 administrator rights on every launch and keeps a small elevated tray process while it is open; the
 resident guard service exists only if you install it.
 
@@ -16,32 +16,48 @@ resident guard service exists only if you install it.
   (`UsoSvc`) and the Windows Update Medic service (`WaaSMedicSvc`), then disables every tracked
   scheduled task under `\Microsoft\Windows\UpdateOrchestrator\`, `\Microsoft\Windows\WindowsUpdate\`,
   `\Microsoft\Windows\WaaSMedic\` and `\Microsoft\Windows\InstallService\`.
-* **One click to allow.** Restores the service start types, task states and the two Windows Update
-  policy values recorded in `snapshot.ini` on the first block, then verifies each one. With the
-  guard service installed the restore is handed to it through a request file and runs as SYSTEM,
-  because Windows refuses part of it to an administrator token (see *Known limitations*); the
-  command reports the guard's verdict, not its own optimism. When `snapshot.ini` is missing or
-  corrupt it restores `snapshot.bak`; when neither is usable it falls back to the Windows defaults
-  (`wuauserv=3`, `UsoSvc=2`, `WaaSMedicSvc=3`, both policy values removed) and says so (see *Known
-  limitations*).
+* **One click to allow.** Restores the service start types and task states recorded in
+  `snapshot.ini` on the first block, and every tracked task the gate recorded in
+  `blocked_tasks.ini`, then verifies each one. A task Windows created or renamed while the gate was
+  blocking is not in the snapshot; the ledger and the tracked-folder rule cover it, so it is not
+  left disabled forever. With the guard service installed the restore is handed to it through a
+  request file and runs as SYSTEM, because Windows refuses part of it to an administrator token
+  (see *Known limitations*); the command reports the guard's verdict, not its own optimism. When
+  `snapshot.ini` is missing or corrupt it restores `snapshot.bak`; when neither is usable it falls
+  back to the Windows defaults (`wuauserv=3`, `UsoSvc=2`, `WaaSMedicSvc=3`) and says so.
 * **Guard service.** `UpdateGateGuard` runs as a `LocalSystem` auto-start service. It checks the
   three services every 30 seconds and the full task list every 5 minutes, and re-disables anything
-  Windows quietly turns back on, including while nobody is logged in. Closing the window does not
-  stop it.
-* **Live status.** The window refreshes every 2 seconds and derives what it shows from measured
+  Windows quietly turns back on, including while nobody is logged in. Each re-disable is one
+  `intervention` line in `guard.log` with a counter, so a tamper loop is visible. While Windows is
+  actively servicing an update the guard holds its enforcement back instead of stopping services
+  underneath the install. Closing the window does not stop it.
+* **Live status.** The window refreshes every 5 seconds and derives what it shows from measured
   state — `blocked`, `partial` (some service or task could not be verified) or `allowed` — instead
-  of trusting `state.ini`. Each refresh opens the service manager six times (start type and state for
-  each of the three services) and reads `guard.log`; the task counters come from `status.ini`
-  together with the time they were measured, and the window says so when that measurement is old.
-  Idle CPU is low but not zero: while blocked, the guard re-checks the services and policies every 30
-  seconds and runs one full `schtasks /query` per 5-minute cycle (one full query took 2.6 s on the
-  machine we measured). `status.ini` is rewritten only when its contents change.
+  of trusting `state.ini`. It reads the service-written `status.ini` (service start types, task
+  counters and their measurement time) and opens the service manager once per refresh, only for the
+  guard status. If that file is older than ten minutes or the guard is not running, it takes the
+  service start types from one live service-manager pass instead of trusting the file. Only the tail
+  of `guard.log` is read, not the whole file, and the window says when the counters it shows are
+  old. The line above the log tail shows the last intervention (what was re-disabled or re-enabled,
+  when, and how many times).
+  Idle CPU is low but not zero: while blocked, the guard re-checks the services every 30 seconds and
+  runs one full `schtasks /query` per 5-minute cycle (one full query took 2.6 s on the machine we
+  measured). `status.ini` is rewritten only when its contents change.
+* **Fast, honest status.** `--status` answers from `status.ini` and one live service query when that
+  file is fresh, and its `source:` line says which path it took; `--status --full` always measures.
+  `--tray` starts the window hidden in the notification area.
 * **Installer wizard.** Five pages: welcome → install folder → options → progress → finish. Start
-  Menu shortcut, Programs and Features entry, custom folder, and an uninstall that re-enables
-  Windows Update before removing files. The wizard's own counter reads "step x of 3", and Cancel
-  does not stop the install page.
+  Menu shortcut, Programs and Features entry, custom folder, run at login (on by default), and an
+  uninstall that re-enables Windows Update before removing files. The wizard's own counter reads
+  "step x of 3", and Cancel is honoured until the last safe step (before the older install is
+  replaced); after that the window says the step cannot be cancelled instead of accepting the click.
 * **Stays in the background.** The title-bar close button hides the window to the notification area
-  instead of quitting; the tray menu restores it or exits for real.
+  instead of quitting; the tray menu restores it or exits for real. *Run at login* (on by default,
+  toggled in the window and set from the installer) writes one per-user
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value and starts the window hidden in the
+  notification area at sign-in. It is not a service and does not touch `HKLM`; the installer and the
+  uninstaller add and remove the same value. Because the 1.x window runs elevated, Windows shows its
+  UAC prompt at sign-in.
 
 ## Requirements
 
@@ -55,8 +71,17 @@ resident guard service exists only if you install it.
 
 Download `UpdateGateSetup.exe` and `SHA256SUMS` from the
 [releases page](https://github.com/edmonbpb/updategate/releases) and run the installer. The wizard
-installs to `C:\Program Files\UpdateGate` by default, registers the guard service and adds a Start
-Menu shortcut.
+installs to `C:\Program Files\UpdateGate` by default, registers the guard service, adds a Start Menu
+shortcut and, unless you clear the option, starts UpdateGate at sign-in. The *Run at login* checkbox
+writes a per-user `HKCU\...\Run` value (no machine-wide change); the window opens hidden in the
+tray. Because the app runs elevated, sign-in shows a UAC prompt.
+
+The wizard installs on a worker thread: the progress page keeps painting, the percentage and step
+line move as each step finishes, and *Cancel* is honoured at the step boundaries that leave nothing
+half-done (before the older install is torn down). After that the button disappears and the page
+says the step cannot be cancelled, instead of accepting a click it cannot honour. The uninstall page
+shows the `--allow` exit code and the `wuauserv` start type it read back, not an unconditional green
+tick.
 
 The binaries are not code-signed, so SmartScreen and UAC report "Unknown publisher". Verify the
 download before running it:
@@ -79,12 +104,33 @@ Two buttons do the work:
 | Button | Effect |
 | --- | --- |
 | Disable updates (red) | Saves a snapshot of the current configuration if no valid one exists, then disables the services, the Medic service and all tracked tasks and reports whatever it could not verify. |
-| Enable updates (green) | Restores the snapshot (or `snapshot.bak`, or the Windows defaults when neither is usable) and only counts as success when every service, task and policy was verified. |
+| Enable updates (green) | Restores the snapshot (or `snapshot.bak`, or the Windows defaults when neither is usable), re-enables every disabled tracked task including ones recorded in `blocked_tasks.ini`, and only counts as success when every service and task was verified. |
 
 The guard button installs or removes the background service; the status line below it shows whether
-the guard is installed and running. The card under the buttons shows the notes of the last operation
+the guard is installed and running. The button on its right toggles *Run at login* (per-user; no
+elevation is involved in changing it). The card under the buttons shows the notes of the last operation
 and, while the mode is *partial*, the reasons the gate is incomplete; the CLI prints the same notes
 and exits non-zero when an operation did not verify.
+
+**Destructive actions ask twice.** The red button, removing the guard service and uninstalling from
+the wizard are all armed by the first click: the card states what the action does to the whole
+machine (or what removing the guard gives up), names the command that undoes it, and the button
+label changes to its confirm label. A second click on the same button within ten seconds runs it;
+any other click cancels the arm and does nothing else. Enter or Space on a focused button goes
+through the same path, so a keyboard user cannot skip the confirmation either. The CLI is
+deliberately single-step so scripts keep working.
+
+**Keyboard and window size.** Tab and Shift+Tab, the arrow keys, Home and End move the focus
+between the painted controls; Enter or Space activates the focused control; Escape hides the app to
+the notification area. The focused control has a visible ring and a Persian accessible name and
+role, so a screen reader can read it (`IAccPropServices` annotation; the default provider exposes
+the regions by id, not as a full child enumeration). Both windows are resizable and maximizable down
+to the size at which every card still fits, and the notes card grows with the window.
+
+**Inspecting state.** The *Last event* card shows the newest `guard.log` line in full (hover it for
+the whole line and the log path) and the last intervention. *Copy status* copies exactly what the
+window shows — mode, the three services, the task counters with their age, the guard state, the last
+event and the log path — and *Open log* opens `guard.log`, saying so when it does not exist yet.
 
 ### Closing the window
 
@@ -96,23 +142,51 @@ a second copy.
 ### CLI
 
 ```text
-UpdateGate.exe --status          print the current state
+UpdateGate.exe --status          print the current state (fast when status.ini is fresh)
+UpdateGate.exe --status --full   force a full task measurement
 UpdateGate.exe --block           block Windows Update
+UpdateGate.exe --block --force   block even while an update is pending or installing
 UpdateGate.exe --allow           restore Windows Update
 UpdateGate.exe --install-guard   register and start the guard service
 UpdateGate.exe --remove-guard    stop and delete the guard service
+UpdateGate.exe --tray            start hidden in the notification area (used at login)
 UpdateGate.exe --svc             run as the service entry point (used by the guard)
 ```
 
 The state-changing commands need an elevated prompt. `--status` works unelevated, but it only sees
 the tasks the current user may read, so treat a low count as incomplete rather than as proof that
-nothing is disabled. Counts are unique task names, not `schtasks` rows.
+nothing is disabled. Counts are unique task names, not `schtasks` rows. `--status` answers from
+`status.ini` when that file is younger than ten minutes and its counters are fresh; the second line
+says `source: status.ini ...`. Otherwise it measures the tasks and says
+`source: measured now ...`; `--status --full` always measures.
 
-`--block` and `--allow` return `0` when the change was applied and verified, `1` when something was
-refused (the notes name it), `3` when the guard service was asked to restore and did not answer
-within 30 seconds, and `4` when the guard refused the request (it was malformed or older than five
-minutes). With the guard installed the command exits on the guard's verdict instead of on its own
-attempt, so a `0` means the protected items were changed too.
+With the guard service installed, `--block` and `--allow` run as SYSTEM inside the guard, and the
+command waits for its verdict. That transition is slow by nature - one protected `schtasks` change
+can take tens of seconds, and the slowest cycle measured on the reference machine took 273 seconds
+for a 23-task block - so the wait is **600 seconds** by default and `--wait=<seconds>` (10 to 3600)
+changes it for a machine that is slower still. The wait is not silent: the guard publishes
+`restore.progress` in `C:\ProgramData\UpdateGate` (same administrator-only folder as the request,
+one writer) after every step, and the command prints a line per step with the step count and how
+long ago the guard last moved. `--status` shows the same line while a transition is running.
+
+`--block --wait=900` and `--allow --wait=60` both work; the option goes after the operation.
+
+`--block` and `--allow` return:
+
+| Code | Meaning |
+| --- | --- |
+| `0` | the guard's verdict says `ok`, or (without the guard installed) the administrator-level change was applied and verified |
+| `1` | something was refused; the notes name it |
+| `2` | the command line could not be understood (an unknown option or a bad `--wait` value); nothing was asked of the guard |
+| `3` | no verdict within the wait budget: the change is **pending, not failed**. The guard keeps working in the background, so run `--status` in a minute instead of retrying, and pass `--wait=<seconds>` next time to wait longer |
+| `4` | the request was refused or had expired (malformed, older than five minutes, or not administrator-only) |
+| `6` | `--block` refused because Windows is servicing or waiting to finish an update; nothing was changed, use `--block --force` to block anyway |
+
+A `0` is never printed before the verdict arrives. With the guard installed the exit code is the
+guard's verdict, so `0` means the protected items were changed too.
+
+The window keeps a 30-second wait because it cannot repaint while it waits; it says the transition
+is pending and the guard carries on.
 
 The installer accepts `--install` and `--uninstall` for silent, windowless operation.
 
@@ -125,9 +199,8 @@ build_setup.bat    :: compiles UpdateGateSetup.exe, embedding the app + icons + 
 
 Both scripts call `vs_env.bat` first, which finds the MSVC toolchain through `vswhere` (Visual
 Studio 2022 / Build Tools) and falls back to the usual install paths. The compiler runs with
-`/W4 /WX`; the `/wd` suppressions kept for the legacy UI code (unused parameters, locals and static
-functions, plus int→float conversions) are listed in the two batch files, so any other warning
-fails the build. The current tree compiles with zero warnings even without them. `version.h` is the only version source: it drives the
+`/W4 /WX` and no `/wd` suppressions at all: any warning fails the build. Both translation units
+compile clean at that setting (`cl /W4 /WX /c` on each). `version.h` is the only version source: it drives the
 `VERSIONINFO` resource in both executables, the Add/Remove Programs `DisplayVersion`, and the
 wizard's version line.
 
@@ -147,32 +220,49 @@ GitHub release.
 | Area | Change on block | Restored from snapshot |
 | --- | --- | --- |
 | `wuauserv`, `UsoSvc`, `WaaSMedicSvc` | Stopped, start type set to Disabled through the service manager and verified with `QueryServiceConfigW` | Yes — original start type, verified the same way. A launch-protected service (`WaaSMedicSvc` on Windows 10/11) cannot be re-enabled even as SYSTEM and stays disabled, which the app reports as an exception |
-| Tasks under `\Microsoft\Windows\UpdateOrchestrator\`, `\Microsoft\Windows\WindowsUpdate\`, `\Microsoft\Windows\WaaSMedic\`, `\Microsoft\Windows\InstallService\` | `schtasks /change /disable`, once per unique task name | Yes — tasks recorded as enabled are re-enabled |
-| `HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU` — `NoAutoUpdate`, `AUOptions` | Set to `1` | Yes — original value, or deleted if it was absent |
+| Tasks under `\Microsoft\Windows\UpdateOrchestrator\`, `\Microsoft\Windows\WindowsUpdate\`, `\Microsoft\Windows\WaaSMedic\`, `\Microsoft\Windows\InstallService\` | `schtasks /change /disable`, once per unique task name; each one is also recorded in `blocked_tasks.ini` | Yes — every disabled tracked task is re-enabled, including one created or renamed after the snapshot |
+| Policy values under `HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU` | Nothing. This version writes no policy value; a snapshot from a pre-1.2 build is undone once (see below) | Legacy snapshots only |
 | `UpdateGateGuard` service | Started if installed; not installed by default | Left running until the guard button removes it |
-| `C:\ProgramData\UpdateGate` | `state.ini`, `status.ini`, `snapshot.ini` / `snapshot.bak` and `guard.log` updated; the folder is locked to SYSTEM and Administrators (Users read-only) | — |
+| `C:\ProgramData\UpdateGate` | `state.ini`, `status.ini`, `snapshot.ini` / `snapshot.bak`, `blocked_tasks.ini` and `guard.log` updated; the folder is locked to SYSTEM and Administrators (Users read-only) | — |
 
 ## How it works
 
 * `state.ini` keeps the requested mode (`blocked` / `partial` / `allowed`) plus the reasons for a
   partial block.
-* `snapshot.ini` keeps the original service start types, task states and policy values, written on
-  the first block; `snapshot.bak` keeps the last known-good copy, and an incomplete snapshot is
-  rejected instead of trusted.
-* `status.ini` is published by the app, the guard and the CLI so the window can show task counters
-  without re-enumerating tasks on every repaint; it is rewritten only when it changes. The counters
-  carry `tasks_measured_at` and `tasks_stale`, and a writer publishes the freshest measurement it
-  knows about rather than its own older in-memory copy.
+* `snapshot.ini` keeps the original service start types and task states, written on the first
+  block; `snapshot.bak` keeps the last known-good copy, and an incomplete snapshot is rejected
+  instead of trusted.
+* `blocked_tasks.ini` is the exact set of tasks the gate disabled and has not restored, with the
+  time each was first disabled. It is written atomically under a file lock (block and the guard can
+  both write it) and an entry is removed only after the task was verifiably enabled or no longer
+  exists. It closes the window in which a task created or renamed after the snapshot stayed
+  disabled.
+* `status.ini` is published by the app, the guard and the CLI so the window can show the service
+  start types and task counters without opening the service manager per service or re-enumerating
+  tasks on every repaint; it is rewritten only when it changes. The counters carry
+  `tasks_measured_at` and `tasks_stale`, `svc=<name>=<start>` carries the start types, and
+  `medic_protected` records the documented Medic exception. A writer publishes the freshest
+  measurement it knows about rather than its own older in-memory copy.
 * `restore.req` and `restore.ack` carry a restore request and its verdict between the elevated app
   and the SYSTEM guard. A request is single use, expires after five minutes, and is ignored unless
   it sits in the locked state folder and the file itself is administrator-only.
-* `guard.log` is a small human-readable event log, shown as the last-event line in the window.
+* `restore.progress` is written by the guard while it works on a request: one entry per step, with
+  the operation, the step count and the last line it recorded. The command line reads it to show
+  that a long transition is alive and deletes nothing; it is removed when the verdict is published.
+  It never decides an exit code - only `restore.ack` does.
+* `guard.log` is a small human-readable event log. Every corrective change is one compact line,
+  `intervention kind=re-disable target=service:wuauserv count=3`, and the newest line is shown by
+  `--status` and in the window. The count covers the current log and one rotated file.
 * All state lives in `C:\ProgramData\UpdateGate`.
 
-The blocking policy layer does not do much on Windows 10/11: `C:\Windows\PolicyDefinitions\WindowsUpdate.admx`
-marks `NoAutoUpdate` as supported on Windows XP only, and `AUOptions` accepts only `2`, `3`, `4`, `5`
-and `7`, so the `1` written by the app is not a valid option. The effective block is the disabled
-services and scheduled tasks.
+Policy is not a blocking mechanism on Windows 10/11, and this version does not pretend otherwise:
+`C:\Windows\PolicyDefinitions\WindowsUpdate.admx` marks `NoAutoUpdate` as supported on Windows XP
+only, and `AUOptions` accepts only `2`, `3`, `4`, `5` and `7` — values that enable behavior, not a
+value that disables Windows Update. UpdateGate 1.1 and earlier wrote `NoAutoUpdate=1` and
+`AUOptions=1`; those writes are gone. The effective block is the disabled services and scheduled
+tasks. A snapshot written by a pre-1.2 build still records those two values, and `--allow` restores
+or removes them once so an upgrade does not leave the old build's change behind; the notes call
+those lines `legacy policy`.
 
 The guard runs the same executable with `--svc`, registered as:
 
@@ -182,6 +272,20 @@ The guard runs the same executable with `--svc`, registered as:
 
 ## Known limitations
 
+* **Blocking waits for an update that is in progress.** `--block` reads the state Windows writes
+  around servicing — `WindowsUpdate\Auto Update\RebootRequired`, Component Based Servicing's
+  `RebootPending` and `PackagesPending` keys, a `PendingFileRenameOperations` value that names a
+  Windows servicing path, and a running task in the tracked update folders — and refuses with exit
+  code `6` when any of them says an update is pending or installing. Stopping and disabling the
+  update services in that window can break the install. Let the update finish (reboot if Windows
+  asks) and block again, or use `--block --force` (Shift+click the red button in the window) to
+  block anyway. While Windows is *actively* servicing, the guard pauses its enforcement instead of
+  stopping services underneath the install; a mere pending reboot does not pause it.
+* **Enable updates re-enables every tracked task.** The gate does not keep a reliable identity for
+  a task across a rename, so it restores every disabled task in the four tracked folders, and the
+  snapshot/ledger decide the wording of the notes. A task that was already disabled before the
+  first block is restored too; the snapshot records what it saw, but the restore does not treat
+  "disabled before UpdateGate" as a reason to leave it off.
 * **A lost snapshot restores defaults, not your values.** Without `snapshot.ini` and
   `snapshot.bak`, *Enable updates* falls back to the Windows defaults rather than to the
   configuration the machine had before the first block, and says so. Uninstalling removes the state
@@ -189,9 +293,13 @@ The guard runs the same executable with `--svc`, registered as:
 * **Counts are unique task names.** `schtasks /query` returns one row per trigger; the app folds
   those rows into one entry per task name so the counters do not inflate (the machine we measured has
   267 `schtasks` rows for 193 tasks in total).
-* **Idle is not zero.** While blocked, the guard re-checks services and policies every 30 seconds and
-  runs one full task enumeration every 5 minutes. CPU use is low, but there is periodic disk and
-  process activity.
+* **Idle is not zero.** While blocked, the guard re-checks the services every 30 seconds and runs
+  one full task enumeration every 5 minutes. CPU use is low, but there is periodic disk and process
+  activity.
+* **Run at login still asks for UAC.** The window is elevated, so the login start shows the UAC
+  prompt (or starts silently where `ConsentPromptBehaviorAdmin=0`). A non-elevated UI is planned; for
+  now, clear *Run at login* if the prompt at sign-in is not acceptable. The value lives in the current
+  user's hive; it is not installed for other accounts.
 * **Unelevated `--status` undercounts.** It cannot read the protected Update Orchestrator tasks, so a
   low task count means "incomplete", not "nothing is disabled".
 * **A launch-protected service stays disabled.** `WaaSMedicSvc` carries `LaunchProtected=2`, and the
@@ -204,10 +312,15 @@ The guard runs the same executable with `--svc`, registered as:
   Medic service to an administrator token. With the guard installed, `--allow` hands the restore to
   it and waits for the verdict; without it, the command restores what an administrator can, names
   the refused tasks and exits 1 instead of claiming a complete restore.
-* **A restore request waits at most 30 seconds.** If the guard service is stopped and will not
-  start, or does not answer in time, `--block`/`--allow` exit 3 and the request is left in
-  `C:\ProgramData\UpdateGate\restore.req` for the guard to pick up when it can; it expires after
-  five minutes. Run `--status` before retrying.
+* **A slow restore is shown as in progress, not as a failure.** `--block`/`--allow` wait up to 600
+  seconds for the guard's verdict (`--wait=<seconds>` changes that) and print one line per step from
+  `C:\ProgramData\UpdateGate\restore.progress`. If the budget runs out, the command exits `3`, which
+  means *pending, not failed*: the guard keeps working and the request stays queued until it expires
+  after five minutes. Run `--status` in a minute; it shows the running transition or the verdict.
+  The window only waits 30 seconds, because it cannot repaint while it waits.
+* **Intervention counters cover the retained log.** `guard.log` rotates at 1 MiB (one `.1` copy
+  kept), and an intervention count reads both files. A count resets only when both files have been
+  replaced.
 * **A partial block is reported as partial.** When a service or task refuses the change, the app
   keeps the gate but reports `partial` with the reasons and exits non-zero from the CLI instead of
   claiming a block.
@@ -215,8 +328,9 @@ The guard runs the same executable with `--svc`, registered as:
   because they use the same services.
 * **No code signature.** SmartScreen and UAC show "Unknown publisher"; verify downloads with
   `SHA256SUMS`.
-* **Installer text.** The step counter reads "step x of 3" for a five-page wizard, and Cancel does
-  not interrupt the install page.
+* **Installer text.** The step counter reads "step x of 3" for a five-page wizard. Cancel is
+  honoured only at the step boundaries before the older install is removed; after that the button is
+  withdrawn and the window says the step cannot be cancelled.
 
 ## Project layout
 
@@ -225,8 +339,14 @@ The guard runs the same executable with `--svc`, registered as:
 | `updategate.cpp` | The app: service and task control, snapshot/restore, guard loop, CLI, GDI+ UI, tray. |
 | `setup.cpp` | The installer wizard: install/uninstall, service registration, shortcut, ARP entry. |
 | `aclcheck.h` | Install-path and state-folder ACL policy, and the task/service name allowlists. |
-| `restore_handshake.h` | The restore request/verdict file format, its validation, and the caller's wait loop. |
+| `restore_handshake.h` | The restore request/verdict/progress file formats, their validation, the wait budget and the caller's wait loop. |
 | `servicecfg.h` | Recovery actions and launch-protection queries, shared by the app and the installer. |
+| `arp.h` | The Programs and Features entry: measured sizes, real `REG_DWORD` flags, read-back verification. |
+| `confirm.h` | The two-step confirmation state machine shared by the app and the wizard. |
+| `autostart.h` | The per-user `HKCU\...\Run` value for *Run at login*. |
+| `setup_flow.h` | The installer's steps, progress percentage, cancel policy and verified uninstall verdict. |
+| `uiaccess.h` | Accessible names and roles for the painted controls (`IAccPropServices`). |
+| `tests/` | The 107-check installer/ARP/confirmation harness and its build script, run by CI. |
 | `resource.rc` / `setup.rc` | Icons, manifest, `VERSIONINFO` resources and the installer payload (app, icon, README). |
 | `version.h` | The single version source for the resources, the installer and the ARP entry. |
 | `build.bat` / `build_setup.bat` | One-shot MSVC builds (no project files needed). |

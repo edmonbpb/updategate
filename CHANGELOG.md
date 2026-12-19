@@ -3,7 +3,115 @@
 All notable changes to UpdateGate are documented here. Versions come from
 `version.h`; the format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [1.2.0] - 2026-12-19
+
+Restore correctness, honest transitions, a complete installer, a faster UI and full keyboard access.
+
+### Added
+
+- `blocked_tasks.ini`: the exact set of tasks the gate disabled, written when a block or a guard
+  pass changes a task, under a file lock and with the same atomic replace as every other state file.
+  Restore uses the union of the snapshot and this ledger, plus the tracked-folder rule for a task
+  the snapshot never saw, so a task created or renamed while the gate was blocking is no longer left
+  disabled forever. An entry is removed only after the task was verifiably enabled or no longer
+  exists.
+- Mid-install guard: `--block` reads the state Windows writes around servicing
+  (`WindowsUpdate\Auto Update\RebootRequired`, Component Based Servicing `RebootPending` and
+  `PackagesPending`, a `PendingFileRenameOperations` entry for a Windows servicing path, and a
+  running task in the tracked update folders). If an update is pending or installing it refuses with
+  exit code `6` and names the evidence, instead of stopping the services underneath the install.
+  `--block --force` (Shift+click the red button) is the documented override; the guard pauses its
+  enforcement while Windows is actively servicing, and resumes when that work ends.
+- `intervention` lines in `guard.log`: every corrective change (a service or task re-disabled by
+  the guard, a service, task or legacy policy value re-enabled by a restore) is one compact line,
+  `intervention kind=re-disable target=service:wuauserv count=3`. The count covers the current log
+  and one rotated file, and `--status` and the window show the newest line.
+- `restore.progress`: the guard publishes one entry per step of a running transition in the same
+  administrator-only folder as the request, and deletes it with the verdict. `--block` / `--allow`
+  print a line per step (step count, elapsed time, how long ago the guard last moved) instead of
+  waiting silently.
+- `--wait=<seconds>` (10 to 3600) sets the verdict budget of `--block` / `--allow`. The default is
+  600 seconds, more than twice the slowest cycle measured on the reference machine (273 seconds for
+  a 23-task block, 102 seconds for the matching allow).
+- `--status` shows a running transition (`transition: block in progress, 17 steps, last step 2s
+  ago: ...`), a request still queued for the guard, or the last verdict, so the exit-3 message
+  ("pending, run --status") leads somewhere.
+- Run at login: a per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value, on by default
+  in the installer, toggled next to the guard button, and removed by the uninstaller. It starts the
+  window hidden in the notification area (`--tray`) at sign-in; no service or `HKLM` change is
+  involved. Because the 1.x window is elevated, sign-in still shows the UAC prompt.
+- Keyboard access in both programs: Tab/Shift+Tab and the arrow keys move the focus, Home/End jump,
+  Enter/Space activate the focused control, Escape hides the app to the tray or closes the wizard.
+  The focus target has a visible ring, and every painted control is annotated with its Persian
+  accessible name and role (`IAccPropServices`).
+- The app and the wizard are resizable and maximizable with a sensible minimum; cards grow with the
+  window and the notes card takes the remaining height.
+- The app inspects its own state: the last event card shows the full log line with a tooltip and the
+  log path, *Copy status* puts exactly what the window shows on the clipboard, and *Open log* opens
+  `guard.log` (or says it does not exist).
+- `tests/ux_harness.cpp` (107 checks) covers the ARP values on a throwaway `HKCU` key, every
+  confirmation transition and the installer's progress/cancel/verdict rules; CI runs it.
+
+### Changed
+
+- The policy layer is gone: blocks and guard passes no longer write `NoAutoUpdate` or
+  `AUOptions`. Neither can block Windows 10/11 (`NoAutoUpdate` is supported on Windows XP only and
+  `AUOptions=1` is not a valid option), so the notes and the status no longer claim a policy change.
+  `--status` prints `policy: not managed`. A snapshot written by a pre-1.2 build still records those
+  two values and `--allow` restores or removes them once, described as a `legacy policy`.
+- `snapshot.ini` no longer records policy values, and a fresh snapshot carries no `reg_` lines.
+- Enable updates re-enables every disabled task in the four tracked update folders, including a task
+  that was already disabled before the first block: the gate has no stable task identity across a
+  rename, so the tracked folders are the safe unit. The README says this instead of implying the
+  snapshot can tell the gate's change from the user's.
+- The destructive actions in the app take two clicks (`confirm.h`): the first click states what the
+  lock does to the whole machine (Store, Defender definitions, drivers, the failed-update banner in
+  Settings) or what removing the guard gives up, names the way back, and arms the button; the second
+  click within ten seconds runs it, any other click cancels. The CLI keeps its single-step
+  behaviour.
+- The installer runs install and uninstall on a worker thread that publishes progress and posts
+  results, so the window keeps painting and Cancel is possible: it is honoured at the step
+  boundaries before the older install is removed and then withdrawn with a line that says the step
+  cannot be cancelled. The uninstall page reports the verified outcome (`--allow` exit code and the
+  `wuauserv` start type) instead of a green tick that was never checked.
+- The window refreshes every 5 seconds from the service-written `status.ini` (service start types and
+  task counters with their measurement time) with one service-manager pass for the guard, instead of
+  six SCM opens and a full `guard.log` read every 2 seconds. A stale `status.ini` or a stopped guard
+  makes it read the services live; only the tail of the log is read.
+- `--status` answers from a fresh `status.ini` plus one SCM pass (2.4-4.2 ms on the reference
+  machine) and prints `source: status.ini (...)`. When the file is missing, incomplete or older than
+  ten minutes it measures and prints `source: measured now (...)`; `--status --full` always measures.
+- The first window frame is sized with `AdjustWindowRectExForDpi` before `CreateWindowEx`, so there
+  is no second resize or first-paint jump; the tray registration retries from a timer instead of
+  sleeping 250 ms on the UI thread.
+- `build.bat` / `build_setup.bat` carry no `/wd` suppressions; both translation units compile clean
+  at `/W4 /WX`.
+- The notification-area icon, the tray menu and single-instance behaviour are unchanged, but the
+  window no longer resizes itself at startup and the style now includes `WS_THICKFRAME`.
+
+### Fixed
+
+- Slow restores are no longer reported as failures: a transition that outlives the caller's budget
+  exits `3` (*pending, not failed*), the request stays with the guard, the work continues, and the
+  verdict can still land after the command returned. The 30-second budget that turned every
+  measured transition (102-273 s) into a false failure is gone.
+- The window no longer calls a pending transition "incomplete"; the result card says *awaiting
+  verdict* in amber while the guard is still working.
+- Add/Remove Programs entry (`arp.h`): `NoModify`/`NoRepair` were written as `REG_DWORD` from a
+  wide string, so the registry held `0x31` instead of `1`; there was no `EstimatedSize` or
+  `InstallDate`, no `VersionMajor`/`VersionMinor`, and a missing `Uninstall.exe` was still named as
+  the remove command. The entry is now written from measured file sizes and read back value by
+  value before the install reports success; `DisplayVersion`, `VersionMajor` and `VersionMinor` come
+  from `version.h`, and an entry without an uninstaller is written with `NoRemove` instead of a
+  command that cannot work.
+- The installer's Cancel no longer claims to work after the last safe step, and a cancel that
+  arrives too late is dropped instead of leaving "cancelling..." on screen forever.
+
+### Removed
+
+- Dead code: the unused `IDD_MAIN` dialog and its control ids, `ui::struct hit`, `geometry::remove`,
+  the write-only last-successful-update registry read and `service_state`, and the unused Persian
+  parameter of `status_report`.
 
 ## [1.1.1] - 2026-12-19
 

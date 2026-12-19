@@ -1,6 +1,7 @@
 ﻿// language: C++, file: updategate.cpp, target: Windows 10/11 x64, MSVC
 // Two-button Windows Update gate with a resident watchdog service.
 #include "aclcheck.h"
+#include "autostart.h"
 #include "restore_handshake.h"
 #include "servicecfg.h"
 #include <windows.h>
@@ -19,14 +20,6 @@
 
 #define APP_NAME L"UpdateGate"
 #define GUARD_SERVICE L"UpdateGateGuard"
-#define IDD_MAIN 101
-#define IDC_STATUS 1001
-#define IDC_BLOCK 1002
-#define IDC_ALLOW 1003
-#define IDC_INSTALL 1004
-#define IDC_REMOVE 1005
-#define IDC_LOG 1006
-#define IDC_GUARD 1007
 
 static SERVICE_STATUS_HANDLE g_svc_status = nullptr;
 static SERVICE_STATUS g_svc_state = {};
@@ -41,6 +34,15 @@ static std::wstring g_exe_path;
 // k_idle_poll_ms even when the wake control never arrives.
 static const DWORD k_enforce_interval_ms = 30000;
 static const DWORD k_idle_poll_ms = 2000;
+// The window no longer re-queries the SCM and rereads the whole log every two
+// seconds: it takes the last status.ini published by the guard (see
+// read_status_file) and falls back to one SCM pass only when that file is stale.
+static const DWORD k_ui_refresh_ms = 5000;
+// status.ini is rewritten whenever its contents change, and the task measurement
+// inside it changes every full guard pass (~5 minutes), so a file younger than
+// this still describes the machine. Older than this, the window and --status
+// measure instead of trusting it.
+static const long long k_status_fresh_s = 600;
 
 // User-defined service control code the app sends after writing a restore request,
 // so the guard picks it up immediately instead of at its next poll. The request
@@ -88,6 +90,64 @@ static std::wstring read_text(const std::wstring& path) {
     std::wstring out(need, L'\0');
     MultiByteToWideChar(CP_UTF8, 0, data.c_str(), (int)data.size(), out.data(), need);
     return out;
+}
+
+// Reads only the tail of a text file. The window shows the last log line, and
+// rereading a growing guard.log in full every refresh was pure I/O.
+static std::wstring read_text_tail(const std::wstring& path, DWORD max_bytes) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return {};
+    LARGE_INTEGER size = {};
+    if (!GetFileSizeEx(h, &size)) {
+        CloseHandle(h);
+        return {};
+    }
+    LONGLONG start = size.QuadPart > max_bytes ? size.QuadPart - max_bytes : 0;
+    LARGE_INTEGER offset = {};
+    offset.QuadPart = start;
+    if (!SetFilePointerEx(h, offset, nullptr, FILE_BEGIN)) {
+        CloseHandle(h);
+        return {};
+    }
+    std::string data;
+    if (size.QuadPart > start) data.reserve((size_t)(size.QuadPart - start));
+    char buf[4096];
+    DWORD got = 0;
+    while (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got) data.append(buf, got);
+    CloseHandle(h);
+    int need = MultiByteToWideChar(CP_UTF8, 0, data.c_str(), (int)data.size(), nullptr, 0);
+    std::wstring out(need, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, data.c_str(), (int)data.size(), out.data(), need);
+    // A byte offset can land inside a UTF-8 sequence; the first partial line is
+    // not a line we want to show, so start at the first newline in the tail.
+    if (start > 0) {
+        const size_t nl = out.find(L'\n');
+        out.erase(0, nl == std::wstring::npos ? out.size() : nl + 1);
+    }
+    return out;
+}
+
+static long long file_modified_seconds(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return 0;
+    ULARGE_INTEGER stamp = {};
+    stamp.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+    stamp.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+    return (long long)(stamp.QuadPart / 10000000ULL) - 11644473600LL;
+}
+
+// The last complete line of a log tail. A trailing line without its newline may
+// still be in flight from the writer, so it is not shown as the last event.
+static std::wstring last_complete_line(const std::wstring& text) {
+    const size_t end = text.find_last_of(L'\n');
+    if (end == std::wstring::npos) return {};
+    const size_t begin = end == 0 ? std::wstring::npos : text.find_last_of(L'\n', end - 1);
+    const size_t from = begin == std::wstring::npos ? 0 : begin + 1;
+    std::wstring line = text.substr(from, end - from);
+    while (!line.empty() && line.back() == L'\r') line.pop_back();
+    return line;
 }
 
 static bool write_text(const std::wstring& path, const std::wstring& text) {
@@ -236,20 +296,6 @@ static bool service_start_type(const wchar_t* name, DWORD& start_type) {
             start_type = cfg->dwStartType;
             ok = true;
         }
-        CloseServiceHandle(svc);
-    }
-    CloseServiceHandle(scm);
-    return ok;
-}
-
-static bool service_state(const wchar_t* name, DWORD& state) {
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) return false;
-    SC_HANDLE svc = OpenServiceW(scm, name, SERVICE_QUERY_STATUS);
-    bool ok = false;
-    if (svc) {
-        SERVICE_STATUS st = {};
-        if (QueryServiceStatus(svc, &st)) { state = st.dwCurrentState; ok = true; }
         CloseServiceHandle(svc);
     }
     CloseServiceHandle(scm);
@@ -498,6 +544,75 @@ struct snapshot {
 
 static const wchar_t* k_gated_services[] = {L"wuauserv", L"UsoSvc", L"WaaSMedicSvc"};
 
+struct published_counters {
+    bool present = false;
+    int disabled = 0;
+    int total = 0;
+    long long measured_at = 0;
+    bool stale = true;
+};
+
+// status.ini is the machine-readable picture the guard publishes for other
+// processes: the mode it believes in, the start type of each gated service, the
+// policy values and the task counters with their measurement time. The window
+// reads this file instead of opening the SCM six times per refresh, and --status
+// uses the counters while the file is fresh. `modified_at` is the last content
+// change, which is also the last full task measurement while the guard runs.
+struct status_file {
+    bool present = false;
+    long long modified_at = 0;
+    bool starts_known[3] = {false, false, false};
+    DWORD starts[3] = {0, 0, 0};
+    bool medic_protected = false;
+    published_counters counters;
+};
+
+static status_file read_status_file() {
+    status_file sf;
+    const std::wstring path = data_path(L"status.ini");
+    const std::wstring text = read_text(path);
+    if (text.empty()) return sf;
+    sf.present = true;
+    sf.modified_at = file_modified_seconds(path);
+    long long disabled = -1;
+    long long total = -1;
+    for (const auto& line : ug_split_lines(text)) {
+        const size_t eq = line.find(L'=');
+        if (eq == std::wstring::npos) continue;
+        const std::wstring key = line.substr(0, eq);
+        const std::wstring value = line.substr(eq + 1);
+        long long number = 0;
+        if (key == L"tasks_disabled" && ug_parse_seconds(value, number)) disabled = number;
+        else if (key == L"tasks_total" && ug_parse_seconds(value, number)) total = number;
+        else if (key == L"tasks_measured_at" && ug_parse_seconds(value, number)) sf.counters.measured_at = number;
+        else if (key == L"tasks_stale") sf.counters.stale = value != L"0";
+        else if (key == L"medic_protected") sf.medic_protected = value == L"1";
+        else if (key == L"svc") {
+            const size_t second = value.find(L'=');
+            if (second == std::wstring::npos) continue;
+            const std::wstring name = value.substr(0, second);
+            long long start = 0;
+            if (!ug_parse_seconds(value.substr(second + 1), start) || start > SERVICE_DISABLED) continue;
+            for (int i = 0; i < 3; i++) {
+                if (name == k_gated_services[i]) {
+                    sf.starts[i] = (DWORD)start;
+                    sf.starts_known[i] = true;
+                }
+            }
+        }
+    }
+    if (disabled >= 0 && total >= 0 && sf.counters.measured_at > 0) {
+        sf.counters.present = true;
+        sf.counters.disabled = (int)disabled;
+        sf.counters.total = (int)total;
+    }
+    return sf;
+}
+
+static published_counters read_published_counters() {
+    return read_status_file().counters;
+}
+
 static bool snapshot_complete(const snapshot& s) {
     for (const wchar_t* name : k_gated_services) {
         bool found = false;
@@ -638,21 +753,101 @@ static gate_mode derive_gate_mode(int services_total, int services_disabled, int
     return gate_mode::partial;
 }
 
+// One OpenSCManager for the window's whole refresh: the guard plus, when asked,
+// the three service configs and their states. The old refresh opened the SCM six
+// times (start type and state, each in its own OpenSCManager call).
+struct scm_snapshot {
+    bool queried = false;
+    bool services_known[3] = {false, false, false};
+    DWORD starts[3] = {0, 0, 0};
+    DWORD states[3] = {0, 0, 0};
+    DWORD launch_level[3] = {0, 0, 0};
+    bool guard_installed = false;
+    bool guard_running = false;
+};
+
+static scm_snapshot query_scm_snapshot(bool include_services) {
+    scm_snapshot s;
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return s;
+    s.queried = true;
+    SC_HANDLE guard = OpenServiceW(scm, GUARD_SERVICE, SERVICE_QUERY_STATUS);
+    if (guard) {
+        s.guard_installed = true;
+        SERVICE_STATUS st = {};
+        if (QueryServiceStatus(guard, &st)) s.guard_running = st.dwCurrentState == SERVICE_RUNNING;
+        CloseServiceHandle(guard);
+    }
+    // status.ini is only trustworthy while its writer is alive; a stopped guard
+    // makes a fresh-looking file stale, so the caller asks for live data then.
+    if (include_services || !s.guard_running) {
+        for (int i = 0; i < 3; i++) {
+            SC_HANDLE svc = OpenServiceW(scm, k_gated_services[i], SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS);
+            if (!svc) continue;
+            DWORD bytes = 0;
+            QueryServiceConfigW(svc, nullptr, 0, &bytes);
+            std::vector<BYTE> raw(bytes + sizeof(QUERY_SERVICE_CONFIGW));
+            auto* cfg = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(raw.data());
+            if (QueryServiceConfigW(svc, cfg, (DWORD)raw.size(), &bytes)) {
+                s.starts[i] = cfg->dwStartType;
+                s.services_known[i] = true;
+            }
+            SERVICE_STATUS st = {};
+            if (QueryServiceStatus(svc, &st)) s.states[i] = st.dwCurrentState;
+            if (s.starts[i] == SERVICE_DISABLED) {
+                DWORD level = 0;
+                DWORD got = 0;
+                if (QueryServiceConfig2W(svc, SERVICE_CONFIG_LAUNCH_PROTECTED,
+                                         reinterpret_cast<LPBYTE>(&level), sizeof(level), &got))
+                    s.launch_level[i] = level;
+            }
+            CloseServiceHandle(svc);
+        }
+    }
+    CloseServiceHandle(scm);
+    return s;
+}
+
+static void add_service_finding(assessment& a, const wchar_t* name, bool known, DWORD start,
+                                bool launch_protected) {
+    if (!known) {
+        a.reasons.push_back(std::wstring(L"service ") + name + L": state unknown");
+        return;
+    }
+    a.services_total++;
+    if (start == SERVICE_DISABLED) {
+        a.services_disabled++;
+        if (launch_protected) a.services_exempt++;
+    } else {
+        a.reasons.push_back(std::wstring(L"service ") + name + L": start type " + std::to_wstring(start));
+    }
+}
+
+// The service half of an assessment from one live snapshot, falling back to the
+// start types published in a fresh status.ini when the SCM could not be read.
+static assessment assess_services(const scm_snapshot& live, const status_file* fallback) {
+    assessment a;
+    for (int i = 0; i < 3; i++) {
+        bool known = live.services_known[i];
+        DWORD start = live.starts[i];
+        bool exempt = live.launch_level[i] != 0;
+        if (!known && fallback && fallback->starts_known[i]) {
+            known = true;
+            start = fallback->starts[i];
+            exempt = i == 2 && fallback->medic_protected;
+        }
+        add_service_finding(a, k_gated_services[i], known, start, exempt);
+    }
+    return a;
+}
+
 static assessment assess_state(const std::vector<task_info>& tasks) {
     assessment a;
     for (const wchar_t* name : k_gated_services) {
         DWORD start = 0;
-        if (!service_start_type(name, start)) {
-            a.reasons.push_back(std::wstring(L"service ") + name + L": state unknown");
-            continue;
-        }
-        a.services_total++;
-        if (start == SERVICE_DISABLED) {
-            a.services_disabled++;
-            if (ug_service_launch_protected(name) != 0) a.services_exempt++;
-        } else {
-            a.reasons.push_back(std::wstring(L"service ") + name + L": start type " + std::to_wstring(start));
-        }
+        const bool known = service_start_type(name, start);
+        add_service_finding(a, name, known, start,
+                            known && start == SERVICE_DISABLED && ug_service_launch_protected(name) != 0);
     }
     a.tasks_total = (int)tasks.size();
     for (const auto& t : tasks) {
@@ -903,38 +1098,6 @@ static op_result apply_allow() {
 // an older in-memory copy overwrite a fresher measurement (observed: 23/23 while 19
 // tasks were disabled). A writer now publishes the freshest measurement it knows
 // about and never its own older numbers, and says when the numbers are stale.
-struct published_counters {
-    bool present = false;
-    int disabled = 0;
-    int total = 0;
-    long long measured_at = 0;
-    bool stale = true;
-};
-
-static published_counters read_published_counters() {
-    published_counters p;
-    const std::wstring text = read_text(data_path(L"status.ini"));
-    long long disabled = -1;
-    long long total = -1;
-    for (const auto& line : ug_split_lines(text)) {
-        const size_t eq = line.find(L'=');
-        if (eq == std::wstring::npos) continue;
-        const std::wstring key = line.substr(0, eq);
-        const std::wstring value = line.substr(eq + 1);
-        long long number = 0;
-        if (key == L"tasks_disabled" && ug_parse_seconds(value, number)) disabled = number;
-        else if (key == L"tasks_total" && ug_parse_seconds(value, number)) total = number;
-        else if (key == L"tasks_measured_at" && ug_parse_seconds(value, number)) p.measured_at = number;
-        else if (key == L"tasks_stale") p.stale = value != L"0";
-    }
-    if (disabled >= 0 && total >= 0 && p.measured_at > 0) {
-        p.present = true;
-        p.disabled = (int)disabled;
-        p.total = (int)total;
-    }
-    return p;
-}
-
 // A measurement is fresh while it is younger than the guard's own republish cycle
 // and usable while it can still be believed at all. The window shows the age of a
 // fresh measurement and refuses to derive "blocked" from an unusable one; 1.1.0
@@ -962,11 +1125,17 @@ static void write_status_file() {
     ensure_data_dir();
     std::wstring text;
     text += std::wstring(L"mode=") + mode_text(read_mode()) + L"\r\n";
-    for (const wchar_t* name : k_gated_services) {
-        DWORD start = 0;
-        service_start_type(name, start);
-        text += std::wstring(L"svc=") + name + L"=" + std::to_wstring(start) + L"\r\n";
+    DWORD starts[3] = {0, 0, 0};
+    for (int i = 0; i < 3; i++) {
+        const bool known = service_start_type(k_gated_services[i], starts[i]);
+        text += std::wstring(L"svc=") + k_gated_services[i] + L"=" +
+                (known ? std::to_wstring(starts[i]) : L"unknown") + L"\r\n";
     }
+    // Published so readers do not have to open the SCM to know whether the Medic
+    // service's disabled state is a documented launch-protection exception.
+    text += std::wstring(L"medic_protected=") +
+            (starts[2] == SERVICE_DISABLED && ug_service_launch_protected(L"WaaSMedicSvc") != 0 ? L"1" : L"0") +
+            L"\r\n";
     reg_value nau = reg_read_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"NoAutoUpdate");
     reg_value auo = reg_read_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"AUOptions");
     text += std::wstring(L"noautoupdate=") + (nau.exists ? std::to_wstring(nau.value) : L"absent") + L"\r\n";
@@ -1050,31 +1219,82 @@ static void enforce_quiet(bool full) {
     write_status_file();
 }
 
-static std::wstring status_report(bool compact, bool persian = false) {
+static const wchar_t* start_type_text(DWORD start) {
+    return start == SERVICE_DISABLED ? L"disabled" :
+           start == SERVICE_AUTO_START ? L"auto" :
+           start == SERVICE_DEMAND_START ? L"manual" : L"other";
+}
+
+static const wchar_t* service_state_text(DWORD state) {
+    return state == SERVICE_RUNNING ? L"running" :
+           state == SERVICE_STOPPED ? L"stopped" : L"pending";
+}
+
+// Fast path: one SCM pass for the services and the guard, and the task counters
+// from a fresh status.ini. It is used only when the file is younger than the
+// guard's publish cycle and the counters themselves are fresh, so the answer is
+// never older than the output says. Anything else measures; --full always does.
+static std::wstring status_report(bool compact, bool force_full = false) {
+    const long long now = ug_now_seconds();
+    const status_file sf = read_status_file();
+    const long long status_age = sf.modified_at > 0 ? now - sf.modified_at : -1;
+    const bool status_fresh = sf.present && status_age >= 0 && status_age <= k_status_fresh_s;
+    const counter_view published_view =
+        evaluate_counters(sf.counters.total, sf.counters.stale, sf.counters.measured_at, now);
+    const bool fast = !force_full && status_fresh && sf.counters.present && published_view.fresh &&
+                      sf.starts_known[0] && sf.starts_known[1] && sf.starts_known[2];
+
+    // Always one OpenSCManager, never six: the guard row and the service rows come
+    // from the same pass.
+    const scm_snapshot live = query_scm_snapshot(true);
+    assessment a;
+    if (fast) {
+        a = assess_services(live, &sf);
+        a.tasks_total = sf.counters.total;
+        a.tasks_enabled = sf.counters.total - sf.counters.disabled;
+        a.mode = derive_gate_mode(a.services_total, a.services_disabled, a.services_exempt,
+                                  a.tasks_total, a.tasks_enabled);
+        if (a.mode == gate_mode::blocked || a.mode == gate_mode::allowed) a.reasons.clear();
+        else if (a.reasons.empty()) a.reasons.push_back(L"not every gated service or update task could be verified");
+    } else {
+        a = assess_state(enumerate_update_tasks());
+    }
+
     std::wstring out;
-    assessment a = assess_state(enumerate_update_tasks());
-    gate_mode mode = display_mode(a);
-    out += persian ? (mode == gate_mode::blocked ? L"حالت: قفل\r\n" :
-                      mode == gate_mode::partial ? L"حالت: ناقص\r\n" : L"حالت: آزاد\r\n")
-                   : (mode == gate_mode::blocked ? L"mode: blocked\r\n" :
-                      mode == gate_mode::partial ? L"mode: partial\r\n" : L"mode: allowed\r\n");
+    const gate_mode mode = display_mode(a);
+    out += mode == gate_mode::blocked ? L"mode: blocked\r\n"
+         : mode == gate_mode::partial ? L"mode: partial\r\n"
+         : L"mode: allowed\r\n";
+    if (fast) {
+        out += L"source: status.ini (" + std::to_wstring(status_age) +
+               L" s old) with one live service query\r\n";
+    } else if (force_full) {
+        out += L"source: measured now (--full)\r\n";
+    } else {
+        out += L"source: measured now (status.ini missing, incomplete, or older than " +
+               std::to_wstring(k_status_fresh_s) + L" s)\r\n";
+    }
     if (mode == gate_mode::partial) {
         for (const auto& reason : a.reasons) out += L"reason: " + reason + L"\r\n";
     }
-    for (const wchar_t* name : k_gated_services) {
-        DWORD start = 0, state = 0;
-        service_start_type(name, start);
-        service_state(name, state);
-        const wchar_t* start_text = start == SERVICE_DISABLED ? L"disabled" :
-                                    start == SERVICE_AUTO_START ? L"auto" :
-                                    start == SERVICE_DEMAND_START ? L"manual" : L"other";
-        const wchar_t* state_text = state == SERVICE_RUNNING ? L"running" :
-                                    state == SERVICE_STOPPED ? L"stopped" : L"pending";
-        std::wstring line = std::wstring(name) + L": " + start_text + L" / " + state_text;
-        const DWORD launch_level = start == SERVICE_DISABLED ? ug_service_launch_protected(name) : 0;
+    for (int i = 0; i < 3; i++) {
+        const bool live_known = live.services_known[i];
+        const bool known = live_known || (fast && sf.starts_known[i]);
+        const DWORD start = live_known ? live.starts[i] : sf.starts[i];
+        std::wstring line = std::wstring(k_gated_services[i]) + L": ";
+        if (!known) {
+            line += L"state unknown";
+        } else {
+            line += start_type_text(start);
+            line += L" / ";
+            line += live_known ? service_state_text(live.states[i]) : L"state unknown";
+        }
+        const DWORD launch_level = live_known ? live.launch_level[i] : 0;
         if (launch_level != 0) {
             line += L" (launch-protected, level " + std::to_wstring(launch_level) +
                     L": the service manager refuses to change it, even for SYSTEM)";
+        } else if (!live_known && i == 2 && sf.medic_protected) {
+            line += L" (launch-protected: the service manager refuses to change it, even for SYSTEM)";
         }
         out += line + L"\r\n";
     }
@@ -1083,33 +1303,37 @@ static std::wstring status_report(bool compact, bool persian = false) {
     out += std::wstring(L"policy NoAutoUpdate: ") + (nau.exists ? std::to_wstring(nau.value) : L"absent") + L"\r\n";
     out += std::wstring(L"policy AUOptions: ") + (auo.exists ? std::to_wstring(auo.value) : L"absent") + L"\r\n";
     out += L"tasks: " + std::to_wstring(a.tasks_total - a.tasks_enabled) + L"/" +
-           std::to_wstring(a.tasks_total) + L" disabled\r\n";
-    if (!compact) {
-        // The counters the window shows come from status.ini; print what that file
-        // says (and how old it is) whenever it disagrees with this measurement.
-        const published_counters published = read_published_counters();
-        if (published.present) {
-            const counter_view view =
-                evaluate_counters(published.total, published.stale, published.measured_at, ug_now_seconds());
-            long long age = ug_now_seconds() - published.measured_at;
-            if (age < 0) age = 0;
-            if (!view.fresh || published.disabled != a.tasks_total - a.tasks_enabled ||
-                published.total != a.tasks_total) {
-                out += L"published: tasks " + std::to_wstring(published.disabled) + L"/" +
-                       std::to_wstring(published.total) + L" (measured " + std::to_wstring(age) + L" s ago" +
-                       (view.fresh ? L"" : L", stale") + L")\r\n";
-            }
+           std::to_wstring(a.tasks_total) + L" disabled";
+    if (fast) {
+        long long age = now - sf.counters.measured_at;
+        if (age < 0) age = 0;
+        out += L" (measured " + std::to_wstring(age) + L" s ago, from status.ini)";
+    }
+    out += L"\r\n";
+    if (!compact && !fast && sf.counters.present) {
+        // On the measured path, say what the counters the window shows claimed,
+        // and how old they are, whenever they disagree with this measurement.
+        const counter_view view =
+            evaluate_counters(sf.counters.total, sf.counters.stale, sf.counters.measured_at, now);
+        long long age = now - sf.counters.measured_at;
+        if (age < 0) age = 0;
+        if (!view.fresh || sf.counters.disabled != a.tasks_total - a.tasks_enabled ||
+            sf.counters.total != a.tasks_total) {
+            out += L"published: tasks " + std::to_wstring(sf.counters.disabled) + L"/" +
+                   std::to_wstring(sf.counters.total) + L" (measured " + std::to_wstring(age) + L" s ago" +
+                   (view.fresh ? L"" : L", stale") + L")\r\n";
         }
     }
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (scm) {
-        SC_HANDLE svc = OpenServiceW(scm, GUARD_SERVICE, SERVICE_QUERY_STATUS);
-        out += svc ? L"guard service: installed\r\n" : L"guard service: not installed\r\n";
-        if (svc) CloseServiceHandle(svc);
-        CloseServiceHandle(scm);
+    if (!live.queried) {
+        out += L"guard service: state unknown\r\n";
+    } else if (!live.guard_installed) {
+        out += L"guard service: not installed\r\n";
+    } else {
+        out += live.guard_running ? L"guard service: installed and running\r\n"
+                                  : L"guard service: installed but not running\r\n";
     }
     if (!compact) {
-        std::wstring log = read_text(data_path(L"guard.log"));
+        std::wstring log = read_text_tail(data_path(L"guard.log"), 4096);
         if (!log.empty()) {
             size_t begin = log.size() > 2000 ? log.size() - 2000 : 0;
             out += L"\r\n--- log ---\r\n" + log.substr(begin);
@@ -1117,7 +1341,6 @@ static std::wstring status_report(bool compact, bool persian = false) {
     }
     return out;
 }
-
 // ---------------------------------------------------------------- gate operations
 
 // True when the guard is installed and running, starting it when asked. The guard
@@ -1545,6 +1768,27 @@ static op_result guard_remove() {
 
 using namespace Gdiplus;
 
+// ---------------------------------------------------------------- run at login
+
+static bool autostart_registered() {
+    std::wstring command;
+    return ug_autostart::read(HKEY_CURRENT_USER, ug_autostart::k_run_key, ug_autostart::k_run_value, command);
+}
+
+static bool autostart_set(bool enabled, std::wstring& why) {
+    DWORD error = 0;
+    const bool ok = enabled
+        ? ug_autostart::write(HKEY_CURRENT_USER, ug_autostart::k_run_key, ug_autostart::k_run_value,
+                              ug_autostart::command_for(g_exe_path), &error)
+        : ug_autostart::remove(HKEY_CURRENT_USER, ug_autostart::k_run_key, ug_autostart::k_run_value, &error);
+    if (!ok) {
+        wchar_t buf[64];
+        swprintf_s(buf, L"registry error %lu", error);
+        why = buf;
+    }
+    return ok;
+}
+
 static ULONG_PTR g_gdi_token = 0;
 static float g_scale = 1.0f;
 
@@ -1552,7 +1796,6 @@ namespace ui {
 
 struct svc_state {
     DWORD start = SERVICE_NO_CHANGE;
-    DWORD state = 0;
     bool ok = false;
 };
 
@@ -1568,11 +1811,11 @@ struct model {
     bool medic_protected = false; // WaaSMedicSvc is launch-protected, so it stays disabled
     bool guard_installed = false;
     bool guard_running = false;
+    bool autostart = false;
     bool has_result = false;
     bool last_ok = true;
     std::vector<std::wstring> notes;
     std::wstring clock;
-    std::wstring last_update;
     std::wstring last_log;
 };
 
@@ -1631,55 +1874,41 @@ static void dot(Graphics& g, float x, float y, float radius, const Color& color)
     g.FillEllipse(&brush, S(x) - S(radius), S(y) - S(radius), S(radius * 2), S(radius * 2));
 }
 
-static std::wstring last_successful_update() {
-    std::wstring out;
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
-                      L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update\\Results\\Install",
-                      0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
-        wchar_t buf[160] = {};
-        DWORD size = sizeof(buf), type = 0;
-        if (RegQueryValueExW(key, L"LastSuccessTime", nullptr, &type,
-                             reinterpret_cast<LPBYTE>(buf), &size) == ERROR_SUCCESS && type == REG_SZ)
-            out = buf;
-        RegCloseKey(key);
-    }
-    return out;
-}
-
 // The window does not enumerate tasks on every repaint (one full schtasks pass took
-// ~1.8 s on the machine this was measured on), so it shows the counters the guard
-// or the last operation published, together with their age (see evaluate_counters).
+// 2.6 s on the machine this was measured on), so it shows the counters the guard or
+// the last operation published, together with their age (see evaluate_counters).
 
-static void read_model(model& m) {
-    m.intent = read_mode();
-    m.wu.start = 0; m.wu.state = 0;
-    m.wu.ok = service_start_type(L"wuauserv", m.wu.start) && service_state(L"wuauserv", m.wu.state);
-    m.uso.ok = service_start_type(L"UsoSvc", m.uso.start) && service_state(L"UsoSvc", m.uso.state);
-    m.medic.ok = service_start_type(L"WaaSMedicSvc", m.medic.start) && service_state(L"WaaSMedicSvc", m.medic.state);
-    m.tasks_disabled = 0;
-    m.tasks_total = 0;
-    m.tasks_measured_at = 0;
-    m.tasks_stale = true;
-    {
-        std::wstring st = read_text(data_path(L"status.ini"));
-        size_t pos = 0;
-        while (pos < st.size()) {
-            size_t eol = st.find(L'\n', pos);
-            if (eol == std::wstring::npos) eol = st.size();
-            std::wstring line = st.substr(pos, eol - pos);
-            pos = eol + 1;
-            if (line.rfind(L"tasks_disabled=", 0) == 0) m.tasks_disabled = _wtoi(line.c_str() + 15);
-            else if (line.rfind(L"tasks_total=", 0) == 0) m.tasks_total = _wtoi(line.c_str() + 12);
-            else if (line.rfind(L"tasks_measured_at=", 0) == 0) m.tasks_measured_at = _wtoi64(line.c_str() + 18);
-            else if (line.rfind(L"tasks_stale=", 0) == 0) m.tasks_stale = _wtoi(line.c_str() + 12) != 0;
-        }
-    }
+// Everything the window shows is derived from one snapshot instead of being read
+// piecemeal: `status` carries the counters and, while fresh, the service start
+// types; `live` carries whatever the SCM had to answer. Pure, so a harness can
+// feed it fresh, stale and missing files without touching the machine.
+static void derive_model(model& m, gate_mode intent, const status_file& status,
+                         const scm_snapshot& live, bool status_fresh, long long now) {
+    m.intent = intent;
+    m.tasks_disabled = status.counters.disabled;
+    m.tasks_total = status.counters.total;
+    m.tasks_measured_at = status.counters.measured_at;
+    m.tasks_stale = status.counters.stale || status.counters.measured_at == 0;
     const counter_view counters =
-        evaluate_counters(m.tasks_total, m.tasks_stale, m.tasks_measured_at, ug_now_seconds());
+        evaluate_counters(m.tasks_total, m.tasks_stale, m.tasks_measured_at, now);
     m.tasks_fresh = counters.fresh;
     // Beyond the usable window the counters no longer decide what the machine is doing.
     const bool counters_usable = counters.usable;
+
+    svc_state* rows[3] = {&m.wu, &m.uso, &m.medic};
+    for (int i = 0; i < 3; i++) {
+        svc_state& row = *rows[i];
+        row.start = 0;
+        row.ok = false;
+        if (live.services_known[i]) {
+            row.start = live.starts[i];
+            row.ok = true;
+        } else if (status_fresh && status.starts_known[i]) {
+            row.start = status.starts[i];
+            row.ok = true;
+        }
+    }
+
     bool services_known = m.wu.ok && m.uso.ok && m.medic.ok;
     bool all_disabled = services_known && m.wu.start == SERVICE_DISABLED &&
                         m.uso.start == SERVICE_DISABLED && m.medic.start == SERVICE_DISABLED;
@@ -1687,11 +1916,14 @@ static void read_model(model& m) {
     // so its disabled state does not make the gate "partial" once everything else is
     // restored; it is reported on its own row instead.
     m.medic_protected = m.medic.ok && m.medic.start == SERVICE_DISABLED &&
-                        ug_service_launch_protected(L"WaaSMedicSvc") != 0;
+                        (live.services_known[2] ? live.launch_level[2] != 0 : status.medic_protected);
     const bool any_restorable_disabled = (m.wu.ok && m.wu.start == SERVICE_DISABLED) ||
                                          (m.uso.ok && m.uso.start == SERVICE_DISABLED) ||
                                          (m.medic.ok && m.medic.start == SERVICE_DISABLED && !m.medic_protected);
-    bool tasks_all_disabled = counters_usable && m.tasks_disabled == m.tasks_total;
+    // Only a fresh measurement may claim the gate is closed: a stale status.ini can
+    // describe a machine whose guard stopped minutes ago, and the services alone do
+    // not say whether Windows re-enabled a task behind it.
+    bool tasks_all_disabled = counters.fresh && m.tasks_disabled == m.tasks_total;
     if (all_disabled && tasks_all_disabled) m.mode = gate_mode::blocked;
     else if (services_known && !any_restorable_disabled && m.intent == gate_mode::allowed) m.mode = gate_mode::allowed;
     else m.mode = gate_mode::partial;
@@ -1704,59 +1936,50 @@ static void read_model(model& m) {
                 if (any_restorable_disabled && !all_disabled) m.notes.push_back(L"only some update services are disabled");
                 if (m.tasks_total == 0) m.notes.push_back(L"the task counters were never measured");
                 else if (!counters_usable) m.notes.push_back(L"the task counters are stale; run --status to measure them");
+                else if (!counters.fresh) m.notes.push_back(L"the task counters are old; run --status to measure them");
                 else if (m.tasks_disabled < m.tasks_total) m.notes.push_back(L"some tracked update tasks are still enabled");
                 if (m.medic_protected && m.intent == gate_mode::allowed)
                     m.notes.push_back(L"WaaSMedicSvc is launch-protected and stays disabled; Windows Update works without it");
             }
         }
     }
-    m.guard_installed = false;
-    m.guard_running = false;
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (scm) {
-        SC_HANDLE svc = OpenServiceW(scm, GUARD_SERVICE, SERVICE_QUERY_STATUS);
-        if (svc) {
-            m.guard_installed = true;
-            SERVICE_STATUS st = {};
-            if (QueryServiceStatus(svc, &st)) m.guard_running = st.dwCurrentState == SERVICE_RUNNING;
-            CloseServiceHandle(svc);
-        }
-        CloseServiceHandle(scm);
-    }
+    m.guard_installed = live.guard_installed;
+    m.guard_running = live.guard_running;
+}
+
+static void read_model(model& m) {
+    const status_file status = read_status_file();
+    const long long now = ug_now_seconds();
+    const long long age = status.modified_at > 0 ? now - status.modified_at : -1;
+    const bool status_fresh = status.present && age >= 0 && age <= k_status_fresh_s;
+    // One SCM pass for the guard always; for the services only when status.ini is
+    // stale or the guard is not running to keep it current.
+    const scm_snapshot live = query_scm_snapshot(!status_fresh);
+    derive_model(m, read_mode(), status, live, status_fresh, now);
+    m.autostart = autostart_registered();
+
     SYSTEMTIME st;
     GetLocalTime(&st);
     wchar_t buf[32];
     swprintf_s(buf, L"%02u:%02u", st.wHour, st.wMinute);
     m.clock = buf;
-    m.last_update = last_successful_update();
-    m.last_log.clear();
-    std::wstring log = read_text(data_path(L"guard.log"));
-    if (!log.empty()) {
-        size_t end = log.find_last_of(L'\n');
-        size_t begin = end == std::wstring::npos ? 0 : log.find_last_of(L'\n', end ? end - 1 : 0);
-        if (begin == std::wstring::npos) begin = 0; else begin += 1;
-        size_t stop = end == std::wstring::npos ? log.size() : end;
-        m.last_log = log.substr(begin, stop - begin);
-    }
+    // Only the tail of the log is read, and only complete lines are shown.
+    m.last_log = last_complete_line(read_text_tail(data_path(L"guard.log"), 4096));
 }
-
-struct hit {
-    int id = 0;
-};
 
 static std::wstring signature(const model& m) {
     wchar_t buf[256];
     const long long age_min = m.tasks_measured_at > 0 ? (ug_now_seconds() - m.tasks_measured_at) / 60 : -1;
-    swprintf_s(buf, L"%d|%u|%u|%u|%d|%d|%d|%d|%s|%d|%d|%d|%d|%lld",
+    swprintf_s(buf, L"%d|%u|%u|%u|%d|%d|%d|%d|%s|%d|%d|%d|%d|%lld|%d",
                (int)m.mode, m.wu.start, m.uso.start, m.medic.start,
                m.tasks_disabled, m.tasks_total, m.guard_installed ? 1 : 0, m.guard_running ? 1 : 0,
                m.clock.c_str(), m.wu.ok ? 1 : 0, (int)m.notes.size(), m.tasks_stale ? 1 : 0,
-               m.medic_protected ? 1 : 0, age_min);
+               m.medic_protected ? 1 : 0, age_min, m.autostart ? 1 : 0);
     return buf;
 }
 
 struct geometry {
-    RectF block, allow, install, remove;
+    RectF block, allow, install, login;
 };
 
 static geometry layout(float w) {
@@ -1767,7 +1990,7 @@ static geometry layout(float w) {
     geo.block = RectF(pad, 196, half, 58);
     geo.allow = RectF(pad + half + 14, 196, half, 58);
     geo.install = RectF(pad, 414, 180, 32);
-    geo.remove = geo.install;
+    geo.login = RectF(w - pad - 196, 414, 196, 32);
     return geo;
 }
 
@@ -1857,9 +2080,18 @@ static void draw(Graphics& g, float w, const model& m, int hover) {
           RectF(guard_btn.X, guard_btn.Y + S(6), guard_btn.Width, S(18)), 11, k_sub, false, true,
           StringAlignmentCenter);
     dot(g, pad + 210, 430, 5, m.guard_running ? k_green : k_dim);
-    label(g, m.guard_running ? L"نگهبان فعال است و قفل را نگه می‌دارد"
-                             : (m.guard_installed ? L"نگهبان نصب است ولی اجرا نمی‌شود" : L"نگهبان نصب نیست"),
-          R(pad + 226, 420, card_w - 240, 18), 11, k_sub, false, true);
+    const float status_x = pad + 226;
+    const float status_w = geo.login.X - 12 - status_x;
+    label(g, m.guard_running ? L"نگهبان فعال است"
+                             : (m.guard_installed ? L"نگهبان اجرا نمی‌شود" : L"نگهبان نصب نیست"),
+          R(status_x, 420, status_w, 18), 11, k_sub, false, true);
+
+    RectF login_btn = R(geo.login.X, geo.login.Y, geo.login.Width, geo.login.Height);
+    fill_round(g, login_btn, 8 * g_scale, hover == 7 ? k_card_alt : k_bg, k_border);
+    dot(g, geo.login.X + 16, geo.login.Y + 16, 5, m.autostart ? k_green : k_dim);
+    label(g, m.autostart ? L"اجرا در ورود: روشن" : L"اجرا در ورود: خاموش",
+          RectF(login_btn.X + S(26), login_btn.Y + S(6), login_btn.Width - S(36), S(18)), 11, k_sub, false, true,
+          StringAlignmentCenter);
 
     RectF log_card = R(pad, 462, card_w, 34);
     fill_round(g, log_card, 10 * g_scale, k_card, Color(0, 0, 0, 0));
@@ -1894,6 +2126,7 @@ static int hit_test(const geometry& geo, float x, float y) {
     if (inside(geo.block)) return 1;
     if (inside(geo.allow)) return 2;
     if (inside(geo.install)) return 6;
+    if (inside(geo.login)) return 7;
     return 0;
 }
 
@@ -1927,9 +2160,9 @@ static void record_result(const op_result& r) {
 
 static NOTIFYICONDATAW g_nid;
 static bool g_tray_added = false;
+static int g_tray_attempts = 0;
 
-static void tray_add(HWND hwnd) {
-    if (g_tray_added) return;
+static void tray_init(HWND hwnd) {
     ZeroMemory(&g_nid, sizeof(g_nid));
     g_nid.cbSize = sizeof(g_nid);
     g_nid.hWnd = hwnd;
@@ -1940,12 +2173,22 @@ static void tray_add(HWND hwnd) {
     g_nid.uCallbackMessage = WM_TRAY_MSG;
     g_nid.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101));
     lstrcpynW(g_nid.szTip, L"UpdateGate - کنترل آپدیت ویندوز", 128);
+}
+
+static bool tray_try_add() {
     g_tray_added = Shell_NotifyIconW(NIM_ADD, &g_nid) != FALSE;
-    if (!g_tray_added) {
-        Sleep(250);
-        g_tray_added = Shell_NotifyIconW(NIM_ADD, &g_nid) != FALSE;
-        if (!g_tray_added) log_line(L"tray icon could not be added");
-    }
+    return g_tray_added;
+}
+
+// Explorer can be slow to accept the icon right after a login. The old code slept
+// 250 ms on the UI thread; the retry now runs from WM_TIMER so the window paints
+// and responds while we wait.
+static void tray_add(HWND hwnd) {
+    if (g_tray_added) return;
+    tray_init(hwnd);
+    if (tray_try_add()) return;
+    g_tray_attempts = 0;
+    SetTimer(hwnd, 2, 500, nullptr);
 }
 
 static void tray_remove() {
@@ -1966,7 +2209,7 @@ static void restore_from_tray(HWND hwnd) {
     SetForegroundWindow(hwnd);
     ui::read_model(g_model);
     g_sig = ui::signature(g_model);
-    SetTimer(hwnd, 1, 2000, nullptr);
+    SetTimer(hwnd, 1, k_ui_refresh_ms, nullptr);
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
@@ -1999,11 +2242,20 @@ static int hit_test_at(HWND hwnd, LPARAM lp) {
 static LRESULT WINAPI ui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE:
-        SetTimer(hwnd, 1, 2000, nullptr);
+        SetTimer(hwnd, 1, k_ui_refresh_ms, nullptr);
         ui::read_model(g_model);
         g_sig = ui::signature(g_model);
         return 0;
     case WM_TIMER: {
+        if (wp == 2) {
+            if (tray_try_add()) {
+                KillTimer(hwnd, 2);
+            } else if (++g_tray_attempts >= 6) {
+                log_line(L"tray icon could not be added");
+                KillTimer(hwnd, 2);
+            }
+            return 0;
+        }
         ui::read_model(g_model);
         std::wstring sig = ui::signature(g_model);
         if (sig != g_sig) {
@@ -2040,6 +2292,21 @@ static LRESULT WINAPI ui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             record_result(r);
         }
         else if (id == 6) record_result(g_model.guard_installed ? guard_remove() : guard_install());
+        else if (id == 7) {
+            op_result r;
+            std::wstring why;
+            const bool want = !g_model.autostart;
+            if (autostart_set(want, why)) {
+                r.summary = want ? L"run at login: on" : L"run at login: off";
+                r.note(r.summary);
+                log_line(want ? L"run at login enabled" : L"run at login disabled");
+            } else {
+                std::wstring message = L"run at login: " + why;
+                r.fail(message);
+                r.summary = L"run at login: not changed";
+            }
+            record_result(r);
+        }
         ui::read_model(g_model);
         g_sig = ui::signature(g_model);
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -2079,7 +2346,7 @@ static LRESULT WINAPI ui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-static int run_gui() {
+static int run_gui(bool start_in_tray = false) {
     CreateMutexW(nullptr, FALSE, L"Local\\UpdateGateUI");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND existing = FindWindowW(L"UpdateGateWindow", nullptr);
@@ -2101,24 +2368,45 @@ static int run_gui() {
     wc.lpszClassName = L"UpdateGateWindow";
     RegisterClassExW(&wc);
 
-    g_scale = GetDpiForSystem() / 96.0f;
+    // Compute the whole frame for the system DPI before the window exists. The old
+    // code sized it with the DPI-unaware AdjustWindowRectEx and then resized it with
+    // GetDpiForWindow + SetWindowPos after creation, which showed as a first-paint
+    // jump on non-100% displays.
+    const DWORD style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_POPUP;
+    const UINT dpi = GetDpiForSystem();
+    g_scale = dpi / 96.0f;
     RECT rc = {0, 0, (LONG)(720 * g_scale), (LONG)(620 * g_scale)};
-    AdjustWindowRectEx(&rc, WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_POPUP, FALSE, 0);
-    HWND hwnd = CreateWindowExW(0, L"UpdateGateWindow", L"UpdateGate", WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_POPUP,
+    AdjustWindowRectExForDpi(&rc, style, FALSE, 0, dpi);
+    HWND hwnd = CreateWindowExW(0, L"UpdateGateWindow", L"UpdateGate", style,
                                 CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
                                 nullptr, nullptr, wc.hInstance, nullptr);
     if (!hwnd) return 1;
 
-    g_scale = GetDpiForWindow(hwnd) / 96.0f;
-    SetWindowPos(hwnd, nullptr, 0, 0, (int)(720 * g_scale), (int)(620 * g_scale), SWP_NOMOVE | SWP_NOZORDER);
+    // CW_USEDEFAULT places the window on the primary monitor, which is the monitor
+    // GetDpiForSystem describes; a different window DPI is therefore a real
+    // difference (a policy or a monitor change), fixed before the first paint.
+    const UINT window_dpi = GetDpiForWindow(hwnd);
+    if (window_dpi != 0 && window_dpi != dpi) {
+        g_scale = window_dpi / 96.0f;
+        RECT fixed = {0, 0, (LONG)(720 * g_scale), (LONG)(620 * g_scale)};
+        AdjustWindowRectExForDpi(&fixed, style, FALSE, 0, window_dpi);
+        SetWindowPos(hwnd, nullptr, 0, 0, fixed.right - fixed.left, fixed.bottom - fixed.top,
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
 
     BOOL dark = TRUE;
     DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
     DWORD corners = 2;
     DwmSetWindowAttribute(hwnd, 33, &corners, sizeof(corners));
 
-    ShowWindow(hwnd, SW_SHOWDEFAULT);
-    UpdateWindow(hwnd);
+    if (start_in_tray) {
+        tray_add(hwnd);
+        ShowWindow(hwnd, SW_HIDE);
+        KillTimer(hwnd, 1);
+    } else {
+        ShowWindow(hwnd, SW_SHOWDEFAULT);
+        UpdateWindow(hwnd);
+    }
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -2154,11 +2442,18 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
 
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    std::wstring arg = (argv && argc > 1) ? std::wstring(argv[1]) : L"";
-    if (argv) LocalFree(argv);
+    std::vector<std::wstring> args;
+    if (argv) {
+        for (int i = 1; i < argc; i++) args.emplace_back(argv[i]);
+        LocalFree(argv);
+    }
+    const std::wstring arg = args.empty() ? L"" : args[0];
+    // --status is fast by default and measures only when status.ini cannot be
+    // trusted; --full forces the measurement, and the output says which happened.
+    const bool full_status = args.size() > 1 && args[1] == L"--full";
 
     if (arg == L"--svc") return run_as_service();
-    if (arg == L"--status") { out(status_report(false)); return 0; }
+    if (arg == L"--status") { out(status_report(false, full_status)); return 0; }
     if (arg == L"--block" || arg == L"--allow") {
         op_result r;
         const int code = gate_op(arg == L"--allow", r);
@@ -2177,6 +2472,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         return r.ok ? 0 : 1;
     }
     if (arg == L"--enforce") { enforce_quiet(true); return 0; }
+    if (arg == L"--tray") return run_gui(true);
     return run_gui();
 }
 

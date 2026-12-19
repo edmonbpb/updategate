@@ -5,6 +5,34 @@ All notable changes to UpdateGate are documented here. Versions come from
 
 ## [Unreleased]
 
+### Added
+
+- Run at login: a per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value, on by default
+  in the installer, toggled next to the guard button, and removed by the uninstaller. It starts the
+  window hidden in the notification area (`--tray`) at sign-in; no service or `HKLM` change is
+  involved. Because the 1.x window is elevated, sign-in still shows the UAC prompt.
+- `--status --full` forces the task measurement, and `--tray` starts the window hidden.
+
+### Changed
+
+- The window refreshes every 5 seconds from the service-written `status.ini` (service start types and
+  task counters with their measurement time) with one service-manager pass for the guard, instead of
+  six SCM opens and a full `guard.log` read every 2 seconds. A stale `status.ini` or a stopped guard
+  makes it read the services live; only the tail of the log is read.
+- `--status` answers from a fresh `status.ini` plus one SCM pass (milliseconds) and prints
+  `source: status.ini (...)`. When the file is missing, incomplete or older than ten minutes it
+  measures and prints `source: measured now (...)`.
+- The first window frame is sized with `AdjustWindowRectExForDpi` before `CreateWindowEx`, so there
+  is no second resize or first-paint jump; the tray registration retries from a timer instead of
+  sleeping 250 ms on the UI thread.
+- `build.bat` / `build_setup.bat` carry no `/wd` suppressions; the tree compiles clean at `/W4 /WX`.
+
+### Removed
+
+- Dead code: the unused `IDD_MAIN` dialog and its control ids, `ui::struct hit`, `geometry::remove`,
+  the write-only last-successful-update registry read and `service_state`, and the unused Persian
+  parameter of `status_report`.
+
 ## [1.1.1] - 2026-12-19
 
 Everything `--allow` could not do with an administrator token now runs in the SYSTEM guard, and the

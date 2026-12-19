@@ -11,6 +11,7 @@
 #include <gdiplus.h>
 #include <dwmapi.h>
 #include <objbase.h>
+#include "uiaccess.h"
 #include <string>
 #include <vector>
 #include <functional>
@@ -523,6 +524,9 @@ static std::wstring g_note;
 static int g_page = 0;
 static int g_percent = 0;
 static int g_hover = -1;
+static int g_focus = 0;         // id of the keyboard focus target
+static bool g_has_focus = false;
+static std::vector<int> g_focus_order;
 static bool g_ok = true;
 static bool g_removing = false;
 static bool opt_shortcut = true;
@@ -577,10 +581,170 @@ static void label(Graphics& g, const std::wstring& text, const RectF& r, float s
     g.DrawString(text.c_str(), (INT)text.size(), &font, r, &fmt, &brush);
 }
 
-static RectF card_rect(float w) { return R(24, 78, w - 48, 272); }
-static float inner_x() { return 24 + 22; }
-static float inner_w(float w) { return (w - 48) - 44; }
-static RectF chk_rect(float w, int i) { return RectF(24 + (w - 48) - 44, 172.0f + (float)i * 46.0f, 22, 22); }
+static const float k_min_w = 560;   // logical px: the Persian description still wraps inside its card
+static const float k_min_h = 448;   // logical px: header, card and the action row
+
+static float pad_for(float w) { return w < 600 ? 20.0f : 24.0f; }
+
+struct geometry {
+    RectF card, next, cancel, browse, chk[3];
+};
+
+// Logical (96-DPI) pixels. The card stretches with the window, the action row
+// stays at the bottom and every other control keeps its distance to the card's
+// right edge, so the wizard fills a bigger window instead of leaving it blank.
+static geometry layout(float w, float h) {
+    float pad = pad_for(w);
+    geometry geo;
+    float card_h = h - 78 - 96;
+    if (card_h < 272) card_h = 272;
+    geo.card = RectF(pad, 78, w - pad * 2, card_h);
+    geo.next = RectF(pad, h - 70, 150, 44);
+    geo.cancel = RectF(pad + 150 + 12, h - 70, 150, 44);
+    geo.browse = RectF(pad + geo.card.Width - 160, 196 + 9, 150, 36);
+    for (int i = 0; i < 3; i++)
+        geo.chk[i] = RectF(pad + geo.card.Width - 44, 172.0f + (float)i * 46.0f, 22, 22);
+    return geo;
+}
+
+static float inner_x(const geometry& geo) { return geo.card.X + 22; }
+static float inner_w(const geometry& geo) { return geo.card.Width - 44; }
+
+static RectF row_rect(const geometry& geo, int i) {
+    return RectF(inner_x(geo), geo.chk[i].Y - 6, inner_w(geo), 34);
+}
+
+enum ui_intent {
+    intent_none,
+    intent_advance,
+    intent_cancel,
+    intent_browse,
+    intent_remove,
+    intent_finish,
+    intent_toggle,
+};
+
+// The primary action is page-dependent: remove on an installed welcome page,
+// install on the options page, finish on the last page.
+static int primary_id(int page, bool installed_now) {
+    if (page == PAGE_WELCOME) return installed_now ? ID_REMOVE : ID_NEXT;
+    if (page == PAGE_DONE) return ID_FINISH;
+    return ID_NEXT;
+}
+
+// Tab/arrow order in reading order: controls inside the card first, then the
+// action row. A busy page has no target, so keys are ignored until it ends.
+static std::vector<int> focus_ids(int page, bool installed_now) {
+    std::vector<int> ids;
+    if (page == PAGE_BUSY) return ids;
+    if (page == PAGE_PATH) ids.push_back(ID_BROWSE);
+    if (page == PAGE_OPTIONS) {
+        ids.push_back(ID_CHK_SHORTCUT);
+        ids.push_back(ID_CHK_SERVICE);
+        ids.push_back(ID_CHK_RUN);
+    }
+    ids.push_back(primary_id(page, installed_now));
+    if (page != PAGE_DONE) ids.push_back(ID_CANCEL);
+    return ids;
+}
+
+// Wraps around the page's order; an id that is not on the page starts at the
+// first target going forward and at the last one going backward.
+static int focus_move(const std::vector<int>& order, int id, int delta) {
+    if (order.empty()) return ID_NONE;
+    int at = -1;
+    for (size_t i = 0; i < order.size(); i++)
+        if (order[i] == id) at = (int)i;
+    if (at < 0) return delta >= 0 ? order.front() : order.back();
+    int n = (int)order.size();
+    int next = (at + delta) % n;
+    if (next < 0) next += n;
+    return order[next];
+}
+
+enum ui_event {
+    event_none = 0,
+    event_activate,
+    event_dismiss,
+};
+
+struct key_result {
+    int focus;
+    ui_event event;
+};
+
+// The wizard's keyboard state machine, pure over the page's focus order.
+// Escape dismisses the wizard except while an installation runs, mirroring
+// the close button which is ignored on the busy page.
+static key_result key_handle(const std::vector<int>& order, int focus, UINT vk, bool shift, bool repeat,
+                             int page) {
+    key_result r = {focus, event_none};
+    switch (vk) {
+    case VK_TAB: r.focus = focus_move(order, focus, shift ? -1 : 1); break;
+    case VK_LEFT:
+    case VK_UP: r.focus = focus_move(order, focus, -1); break;
+    case VK_RIGHT:
+    case VK_DOWN: r.focus = focus_move(order, focus, 1); break;
+    case VK_HOME: r.focus = order.empty() ? ID_NONE : order.front(); break;
+    case VK_END: r.focus = order.empty() ? ID_NONE : order.back(); break;
+    case VK_RETURN:
+    case VK_SPACE:
+        if (!repeat && focus != ID_NONE && page != PAGE_BUSY) r.event = event_activate;
+        break;
+    case VK_ESCAPE:
+        if (page != PAGE_BUSY) r.event = event_dismiss;
+        break;
+    default: break;
+    }
+    return r;
+}
+
+static ui_intent intent_of(int id) {
+    switch (id) {
+    case ID_NEXT: return intent_advance;
+    case ID_CANCEL: return intent_cancel;
+    case ID_BROWSE: return intent_browse;
+    case ID_REMOVE: return intent_remove;
+    case ID_FINISH: return intent_finish;
+    case ID_CHK_SHORTCUT:
+    case ID_CHK_SERVICE:
+    case ID_CHK_RUN: return intent_toggle;
+    default: return intent_none;
+    }
+}
+
+// Pure page transition for the navigation intents. Advancing from the options
+// page is the installation itself; run_install() moves the page to BUSY/DONE.
+static int page_after(int page, ui_intent intent) {
+    if (intent == intent_advance) {
+        if (page == PAGE_WELCOME) return PAGE_PATH;
+        if (page == PAGE_PATH) return PAGE_OPTIONS;
+    }
+    return page;
+}
+
+static const wchar_t* control_name(int page, int id) {
+    switch (id) {
+    case ID_NEXT: return page == PAGE_OPTIONS ? L"نصب" : L"بعدی";
+    case ID_CANCEL: return L"انصراف";
+    case ID_BROWSE: return L"تغییر پوشه‌ی نصب";
+    case ID_REMOVE: return L"حذف نصب";
+    case ID_FINISH: return L"پایان";
+    case ID_CHK_SHORTCUT: return L"ساخت شورتکات در منوی استارت";
+    case ID_CHK_SERVICE: return L"نصب سرویس نگهبان برای محافظت دائمی";
+    case ID_CHK_RUN: return L"اجرای برنامه بعد از نصب";
+    default: return L"";
+    }
+}
+
+static void focus_ring(Graphics& g, const RectF& r) {
+    float inset = 3.0f * g_scale;
+    RectF ring(r.X - inset, r.Y - inset, r.Width + inset * 2, r.Height + inset * 2);
+    GraphicsPath path;
+    round_rect(path, ring, 13 * g_scale);
+    Pen pen(Color(0x4C, 0x8D, 0xF6), 2.0f * g_scale);
+    g.DrawPath(&pen, &path);
+}
 
 static void draw_checkbox(Graphics& g, const RectF& r, bool on) {
     fill_round(g, r, 6 * g_scale, on ? k_green : k_card_alt, on ? Color(0, 0, 0, 0) : k_border);
@@ -602,27 +766,27 @@ static void draw_button(Graphics& g, const RectF& r, const std::wstring& text, c
           StringAlignmentCenter);
 }
 
-static void paint(HWND hwnd, HDC dc) {
-    RECT client = {};
-    GetClientRect(hwnd, &client);
+static void paint_dc(HDC dc, float w, float h) {
     Graphics g(dc);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
-    float w = client.right / g_scale;
+    geometry geo = layout(w, h);
     g.Clear(k_bg);
 
     label(g, L"UpdateGate", R(24, 14, 320, 34), 22, k_text, true);
-    label(g, L"نصب‌کننده‌ی برنامه", R(24, 46, w - 48, 18), 12, k_sub, false, true, StringAlignmentFar);
+    label(g, L"نصب‌کننده‌ی برنامه", R(geo.card.X, 46, geo.card.Width, 18), 12, k_sub, false, true,
+          StringAlignmentFar);
     if (g_page <= PAGE_OPTIONS) {
         wchar_t counter[64];
         wsprintfW(counter, L"مرحله %d از 3", g_page + 1);
-        label(g, counter, R(w - 224, 18, 200, 20), 11, k_dim, false, true, StringAlignmentFar);
+        label(g, counter, R(geo.card.X + geo.card.Width - 200, 18, 200, 20), 11, k_dim, false, true,
+              StringAlignmentFar);
     }
 
-    RectF card = card_rect(w);
+    RectF card = R(geo.card.X, geo.card.Y, geo.card.Width, geo.card.Height);
     fill_round(g, card, 12 * g_scale, k_card, k_border);
 
-    float x = inner_x(), cw = inner_w(w);
+    float x = inner_x(geo), cw = inner_w(geo);
     if (g_page == PAGE_WELCOME) {
         if (installed()) {
             label(g, L"UpdateGate از قبل نصب شده است", R(x, 100, cw, 34), 19, k_text, true, true, StringAlignmentFar);
@@ -653,8 +817,9 @@ static void paint(HWND hwnd, HDC dc) {
                                   L"اجرای برنامه بعد از نصب"};
         bool vals[3] = {opt_shortcut, opt_service, opt_run};
         for (int i = 0; i < 3; i++) {
-            RectF c = chk_rect(w, i);
+            RectF c = geo.chk[i];
             draw_checkbox(g, R(c.X, c.Y, c.Width, c.Height), vals[i]);
+            if (g_has_focus && g_focus == ID_CHK_SHORTCUT + i) focus_ring(g, R(c.X, c.Y, c.Width, c.Height));
             label(g, rows[i], R(x, c.Y - 1, cw - 34, 26), 13, k_text, false, true, StringAlignmentFar);
         }
     } else if (g_page == PAGE_BUSY) {
@@ -701,7 +866,7 @@ static void paint(HWND hwnd, HDC dc) {
         }
     }
 
-    float bw = 150, bh = 44, by = 378;
+    float bw = 150, bh = 44;
     if (g_page != PAGE_BUSY) {
         std::wstring primary_text = L"بعدی";
         Color primary_fill = k_green;
@@ -715,12 +880,57 @@ static void paint(HWND hwnd, HDC dc) {
             primary_fill = Color(min(255, primary_fill.GetR() + 18), min(255, primary_fill.GetG() + 18),
                                  min(255, primary_fill.GetB() + 18));
         }
-        draw_button(g, R(24, by, bw, bh), primary_text, primary_fill, Color(255, 255, 255), false);
-        if (g_page != PAGE_DONE) draw_button(g, R(24 + bw + 12, by, bw, bh), L"انصراف", k_card, k_text, true);
-        if (g_page == PAGE_PATH) draw_button(g, R(x + cw - 150 - 10, 196 + 9, 150, 36), L"تغییر…", k_card, k_text, true);
+        RectF next = R(geo.next.X, geo.next.Y, bw, bh);
+        draw_button(g, next, primary_text, primary_fill, Color(255, 255, 255), false);
+        if (g_has_focus && (g_focus == ID_NEXT || g_focus == ID_REMOVE || g_focus == ID_FINISH))
+            focus_ring(g, next);
+        if (g_page != PAGE_DONE) {
+            RectF cancel = R(geo.cancel.X, geo.cancel.Y, bw, bh);
+            draw_button(g, cancel, L"انصراف", k_card, k_text, true);
+            if (g_has_focus && g_focus == ID_CANCEL) focus_ring(g, cancel);
+        }
+        if (g_page == PAGE_PATH) {
+            RectF browse = R(geo.browse.X, geo.browse.Y, geo.browse.Width, geo.browse.Height);
+            draw_button(g, browse, L"تغییر…", k_card, k_text, true);
+            if (g_has_focus && g_focus == ID_BROWSE) focus_ring(g, browse);
+        }
     } else {
-        label(g, L"لطفاً صبر کنید…", R(24, 386, 300, 28), 12, k_dim, false, true, StringAlignmentNear);
+        label(g, L"لطفاً صبر کنید…", R(geo.card.X, geo.next.Y + 8, 300, 28), 12, k_dim, false, true,
+              StringAlignmentNear);
     }
+}
+
+static void paint(HWND hwnd, HDC dc) {
+    RECT client = {};
+    GetClientRect(hwnd, &client);
+    paint_dc(dc, (float)client.right / g_scale, (float)client.bottom / g_scale);
+}
+
+// Page changes recompute the keyboard order and the optional screen-reader
+// names; nothing else in the window depends on either.
+static void annotate_controls(HWND hwnd) {
+    ug_acc_region regions[6];
+    int count = 0;
+    for (int id : g_focus_order) {
+        if (count >= 6) break;
+        regions[count].child_id = id;
+        regions[count].name = control_name(g_page, id);
+        regions[count].role = id >= ID_CHK_SHORTCUT ? ROLE_SYSTEM_CHECKBUTTON : ROLE_SYSTEM_PUSHBUTTON;
+        count++;
+    }
+    if (count > 0) ug_acc_annotate(hwnd, regions, count);
+}
+
+static void sync_focus(HWND hwnd) {
+    g_focus_order = focus_ids(g_page, g_page == PAGE_BUSY ? false : installed());
+    g_focus = g_focus_order.empty() ? ID_NONE : g_focus_order.front();
+    annotate_controls(hwnd);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+static void set_page(HWND hwnd, int page) {
+    g_page = page;
+    sync_focus(hwnd);
 }
 
 static void choose_folder() {
@@ -752,7 +962,7 @@ static void choose_folder() {
 
 static void run_install() {
     g_removing = false;
-    g_page = PAGE_BUSY;
+    set_page(g_hwnd, PAGE_BUSY);
     g_percent = 0;
     g_step = L"در حال آماده‌سازی…";
     InvalidateRect(g_hwnd, nullptr, TRUE);
@@ -768,13 +978,12 @@ static void run_install() {
     g_note = log;
     g_percent = 100;
     Sleep(200);
-    g_page = PAGE_DONE;
-    InvalidateRect(g_hwnd, nullptr, FALSE);
+    set_page(g_hwnd, PAGE_DONE);
 }
 
 static void run_remove() {
     g_removing = true;
-    g_page = PAGE_BUSY;
+    set_page(g_hwnd, PAGE_BUSY);
     g_percent = 15;
     g_step = L"آزادکردن آپدیت‌ها…";
     InvalidateRect(g_hwnd, nullptr, TRUE);
@@ -783,8 +992,7 @@ static void run_remove() {
     g_ok = do_uninstall(log);
     g_note = log;
     g_percent = 100;
-    g_page = PAGE_DONE;
-    InvalidateRect(g_hwnd, nullptr, FALSE);
+    set_page(g_hwnd, PAGE_DONE);
 }
 
 static void finish_and_close() {
@@ -793,29 +1001,50 @@ static void finish_and_close() {
     DestroyWindow(g_hwnd);
 }
 
-static int hit_test(float w, float x, float y) {
+static int hit_test(float w, float h, float x, float y) {
     auto in = [&](const RectF& r) { return x >= r.X && x <= r.GetRight() && y >= r.Y && y <= r.GetBottom(); };
-    float bw = 150, bh = 44, by = 378;
+    geometry geo = layout(w, h);
     if (g_page != PAGE_BUSY) {
-        if (in(RectF(24, by, bw, bh))) {
-            if (g_page == PAGE_WELCOME) return installed() ? ID_REMOVE : ID_NEXT;
-            if (g_page == PAGE_DONE) return ID_FINISH;
-            return ID_NEXT;
-        }
-        if (g_page != PAGE_DONE && in(RectF(24 + bw + 12, by, bw, bh))) return ID_CANCEL;
-    }
-    if (g_page == PAGE_PATH) {
-        float cw = inner_w(w);
-        if (in(RectF(inner_x() + cw - 150 - 10, 196 + 9, 150, 36))) return ID_BROWSE;
+        if (in(geo.next)) return primary_id(g_page, installed());
+        if (g_page != PAGE_DONE && in(geo.cancel)) return ID_CANCEL;
+        if (g_page == PAGE_PATH && in(geo.browse)) return ID_BROWSE;
     }
     if (g_page == PAGE_OPTIONS) {
-        for (int i = 0; i < 3; i++) {
-            RectF c = chk_rect(w, i);
-            RectF row(inner_x(), c.Y - 6, inner_w(w), 34);
-            if (in(row)) return ID_CHK_SHORTCUT + i;
-        }
+        for (int i = 0; i < 3; i++)
+            if (in(row_rect(geo, i))) return ID_CHK_SHORTCUT + i;
     }
     return ID_NONE;
+}
+
+// One activation path for the mouse, Tab+Enter and Space.
+static void activate_selected(HWND hwnd) {
+    switch (intent_of(g_focus)) {
+    case intent_advance:
+        if (g_page == PAGE_OPTIONS) run_install();
+        else set_page(hwnd, page_after(g_page, intent_advance));
+        return;
+    case intent_cancel:
+        DestroyWindow(hwnd);
+        return;
+    case intent_browse:
+        choose_folder();
+        return;
+    case intent_remove:
+        run_remove();
+        return;
+    case intent_finish:
+        finish_and_close();
+        return;
+    case intent_toggle: {
+        bool* targets[3] = {&opt_shortcut, &opt_service, &opt_run};
+        int at = g_focus - ID_CHK_SHORTCUT;
+        if (at >= 0 && at < 3) *targets[at] = !*targets[at];
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
+    default:
+        return;
+    }
 }
 
 static LRESULT WINAPI proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -826,6 +1055,38 @@ static LRESULT WINAPI proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HDC dc = BeginPaint(hwnd, &ps);
         paint(hwnd, dc);
         EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_CREATE:
+        sync_focus(hwnd);
+        return 0;
+    case WM_SIZE:
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    // The wizard handles its own Tab/arrow/Enter navigation, so a dialog
+    // manager must not consume those keys if this window is ever placed in one.
+    case WM_GETDLGCODE:
+        return DLGC_WANTALLKEYS | DLGC_WANTARROWS | DLGC_WANTTAB;
+    case WM_SETFOCUS:
+        if (g_focus_order.empty()) g_focus = ID_NONE;
+        else if (g_focus == ID_NONE) g_focus = g_focus_order.front();
+        g_has_focus = true;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_KILLFOCUS:
+        g_has_focus = false;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_KEYDOWN: {
+        key_result key = key_handle(g_focus_order, g_focus, (UINT)wp,
+                                           (GetKeyState(VK_SHIFT) & 0x8000) != 0,
+                                           (lp & 0x40000000) != 0, g_page);
+        if (key.event == event_activate) activate_selected(hwnd);
+        else if (key.event == event_dismiss) DestroyWindow(hwnd);
+        if (key.focus != g_focus) {
+            g_focus = key.focus;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
         return 0;
     }
     case WM_DPICHANGED: {
@@ -840,7 +1101,7 @@ static LRESULT WINAPI proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RECT client = {};
         GetClientRect(hwnd, &client);
         float x = (float)GET_X_LPARAM(lp) / g_scale, y = (float)GET_Y_LPARAM(lp) / g_scale;
-        int hover = hit_test(client.right / g_scale, x, y);
+        int hover = hit_test(client.right / g_scale, client.bottom / g_scale, x, y);
         if (hover != g_hover) {
             g_hover = hover;
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -851,25 +1112,16 @@ static LRESULT WINAPI proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RECT client = {};
         GetClientRect(hwnd, &client);
         float x = (float)GET_X_LPARAM(lp) / g_scale, y = (float)GET_Y_LPARAM(lp) / g_scale;
-        int id = hit_test(client.right / g_scale, x, y);
-        if (id == ID_CANCEL) {
-            DestroyWindow(hwnd);
-        } else if (id == ID_NEXT) {
-            if (g_page == PAGE_WELCOME) g_page = PAGE_PATH;
-            else if (g_page == PAGE_PATH) g_page = PAGE_OPTIONS;
-            else if (g_page == PAGE_OPTIONS) { run_install(); return 0; }
-            InvalidateRect(hwnd, nullptr, FALSE);
-        } else if (id == ID_REMOVE) {
-            run_remove();
-        } else if (id == ID_BROWSE) {
-            choose_folder();
-        } else if (id == ID_FINISH) {
-            finish_and_close();
-        } else if (id >= ID_CHK_SHORTCUT && id <= ID_CHK_RUN) {
-            bool* targets[3] = {&opt_shortcut, &opt_service, &opt_run};
-            *targets[id - ID_CHK_SHORTCUT] = !*targets[id - ID_CHK_SHORTCUT];
-            InvalidateRect(hwnd, nullptr, FALSE);
-        }
+        int id = hit_test(client.right / g_scale, client.bottom / g_scale, x, y);
+        if (id == ID_NONE) return 0;
+        g_focus = id;
+        activate_selected(hwnd);
+        return 0;
+    }
+    case WM_GETMINMAXINFO: {
+        auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+        mmi->ptMinTrackSize.x = (LONG)(k_min_w * g_scale);
+        mmi->ptMinTrackSize.y = (LONG)(k_min_h * g_scale);
         return 0;
     }
     case WM_CLOSE:
@@ -877,6 +1129,7 @@ static LRESULT WINAPI proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
+        ug_acc_shutdown();
         PostQuitMessage(0);
         return 0;
     }
@@ -911,11 +1164,11 @@ static int run_gui() {
     wc.lpszClassName = L"UpdateGateSetup";
     RegisterClassExW(&wc);
 
+    const DWORD style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME | WS_POPUP;
     g_scale = GetDpiForSystem() / 96.0f;
     RECT rc = {0, 0, (LONG)(640 * g_scale), (LONG)(448 * g_scale)};
-    AdjustWindowRectEx(&rc, WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_POPUP, FALSE, 0);
-    g_hwnd = CreateWindowExW(0, L"UpdateGateSetup", L"نصب UpdateGate",
-                             WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_POPUP, CW_USEDEFAULT, CW_USEDEFAULT,
+    AdjustWindowRectEx(&rc, style, FALSE, 0);
+    g_hwnd = CreateWindowExW(0, L"UpdateGateSetup", L"نصب UpdateGate", style, CW_USEDEFAULT, CW_USEDEFAULT,
                              rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, wc.hInstance, nullptr);
     if (!g_hwnd) return 1;
     BOOL dark = TRUE;
@@ -924,11 +1177,13 @@ static int run_gui() {
     DwmSetWindowAttribute(g_hwnd, 33, &corners, sizeof(corners));
     ShowWindow(g_hwnd, SW_SHOWDEFAULT);
     UpdateWindow(g_hwnd);
+    SetFocus(g_hwnd);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    ug_acc_shutdown();
     CoUninitialize();
     GdiplusShutdown(token);
     return 0;

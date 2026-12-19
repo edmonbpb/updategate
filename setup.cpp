@@ -909,16 +909,22 @@ static void paint(HWND hwnd, HDC dc) {
 // Page changes recompute the keyboard order and the optional screen-reader
 // names; nothing else in the window depends on either.
 static void annotate_controls(HWND hwnd) {
-    ug_acc_region regions[6];
+    // Every id the wizard can show is annotated on every page, with an empty
+    // name for the ones this page does not use, so a page change clears them.
+    static const int k_all_ids[] = {ID_NEXT, ID_CANCEL, ID_BROWSE, ID_REMOVE, ID_FINISH,
+                                    ID_CHK_SHORTCUT, ID_CHK_SERVICE, ID_CHK_RUN};
+    ug_acc_region regions[8];
     int count = 0;
-    for (int id : g_focus_order) {
-        if (count >= 6) break;
+    for (int id : k_all_ids) {
+        bool on_page = false;
+        for (int focused : g_focus_order)
+            if (focused == id) on_page = true;
         regions[count].child_id = id;
-        regions[count].name = control_name(g_page, id);
+        regions[count].name = on_page ? control_name(g_page, id) : L"";
         regions[count].role = id >= ID_CHK_SHORTCUT ? ROLE_SYSTEM_CHECKBUTTON : ROLE_SYSTEM_PUSHBUTTON;
         count++;
     }
-    if (count > 0) ug_acc_annotate(hwnd, regions, count);
+    ug_acc_annotate(hwnd, regions, count);
 }
 
 static void sync_focus(HWND hwnd) {

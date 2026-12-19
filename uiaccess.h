@@ -55,7 +55,14 @@ static bool ug_acc_annotate(HWND hwnd, const ug_acc_region* regions, int count) 
     bool ok = true;
     for (int i = 0; i < count; i++) {
         const ug_acc_region& r = regions[i];
-        if (!r.name || !*r.name) continue;
+        if (!r.name || !*r.name) {
+            // A region that is not on screen clears its annotation, so a page
+            // change never leaves a stale name behind for a vanished control.
+            MSAAPROPID props[2] = {k_ug_prop_name, k_ug_prop_role};
+            g_ug_accprop->ClearHwndProps(hwnd, static_cast<DWORD>(OBJID_CLIENT), static_cast<DWORD>(r.child_id),
+                                         props, 2);
+            continue;
+        }
         if (FAILED(g_ug_accprop->SetHwndPropStr(hwnd, static_cast<DWORD>(OBJID_CLIENT), static_cast<DWORD>(r.child_id),
                                                k_ug_prop_name, r.name)))
             ok = false;

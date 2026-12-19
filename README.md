@@ -17,10 +17,13 @@ resident guard service exists only if you install it.
   scheduled task under `\Microsoft\Windows\UpdateOrchestrator\`, `\Microsoft\Windows\WindowsUpdate\`,
   `\Microsoft\Windows\WaaSMedic\` and `\Microsoft\Windows\InstallService\`.
 * **One click to allow.** Restores the service start types, task states and the two Windows Update
-  policy values recorded in `snapshot.ini` on the first block, then verifies each one. When
-  `snapshot.ini` is missing or corrupt it restores `snapshot.bak`; when neither is usable it falls
-  back to the Windows defaults (`wuauserv=3`, `UsoSvc=2`, `WaaSMedicSvc=3`, both policy values
-  removed) and says so (see *Known limitations*).
+  policy values recorded in `snapshot.ini` on the first block, then verifies each one. With the
+  guard service installed the restore is handed to it through a request file and runs as SYSTEM,
+  because Windows refuses part of it to an administrator token (see *Known limitations*); the
+  command reports the guard's verdict, not its own optimism. When `snapshot.ini` is missing or
+  corrupt it restores `snapshot.bak`; when neither is usable it falls back to the Windows defaults
+  (`wuauserv=3`, `UsoSvc=2`, `WaaSMedicSvc=3`, both policy values removed) and says so (see *Known
+  limitations*).
 * **Guard service.** `UpdateGateGuard` runs as a `LocalSystem` auto-start service. It checks the
   three services every 30 seconds and the full task list every 5 minutes, and re-disables anything
   Windows quietly turns back on, including while nobody is logged in. Closing the window does not
@@ -28,8 +31,9 @@ resident guard service exists only if you install it.
 * **Live status.** The window refreshes every 2 seconds and derives what it shows from measured
   state — `blocked`, `partial` (some service or task could not be verified) or `allowed` — instead
   of trusting `state.ini`. Each refresh opens the service manager six times (start type and state for
-  each of the three services) and reads `guard.log`; the task counters come from `status.ini`. Idle
-  CPU is low but not zero: while blocked, the guard re-checks the services and policies every 30
+  each of the three services) and reads `guard.log`; the task counters come from `status.ini`
+  together with the time they were measured, and the window says so when that measurement is old.
+  Idle CPU is low but not zero: while blocked, the guard re-checks the services and policies every 30
   seconds and runs one full `schtasks /query` per 5-minute cycle (one full query took 2.6 s on the
   machine we measured). `status.ini` is rewritten only when its contents change.
 * **Installer wizard.** Five pages: welcome → install folder → options → progress → finish. Start
@@ -104,6 +108,12 @@ The state-changing commands need an elevated prompt. `--status` works unelevated
 the tasks the current user may read, so treat a low count as incomplete rather than as proof that
 nothing is disabled. Counts are unique task names, not `schtasks` rows.
 
+`--block` and `--allow` return `0` when the change was applied and verified, `1` when something was
+refused (the notes name it), `3` when the guard service was asked to restore and did not answer
+within 30 seconds, and `4` when the guard refused the request (it was malformed or older than five
+minutes). With the guard installed the command exits on the guard's verdict instead of on its own
+attempt, so a `0` means the protected items were changed too.
+
 The installer accepts `--install` and `--uninstall` for silent, windowless operation.
 
 ## Build
@@ -136,7 +146,7 @@ GitHub release.
 
 | Area | Change on block | Restored from snapshot |
 | --- | --- | --- |
-| `wuauserv`, `UsoSvc`, `WaaSMedicSvc` | Stopped, start type set to Disabled through the service manager and verified with `QueryServiceConfigW` | Yes — original start type, verified the same way |
+| `wuauserv`, `UsoSvc`, `WaaSMedicSvc` | Stopped, start type set to Disabled through the service manager and verified with `QueryServiceConfigW` | Yes — original start type, verified the same way. A launch-protected service (`WaaSMedicSvc` on Windows 10/11) cannot be re-enabled even as SYSTEM and stays disabled, which the app reports as an exception |
 | Tasks under `\Microsoft\Windows\UpdateOrchestrator\`, `\Microsoft\Windows\WindowsUpdate\`, `\Microsoft\Windows\WaaSMedic\`, `\Microsoft\Windows\InstallService\` | `schtasks /change /disable`, once per unique task name | Yes — tasks recorded as enabled are re-enabled |
 | `HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU` — `NoAutoUpdate`, `AUOptions` | Set to `1` | Yes — original value, or deleted if it was absent |
 | `UpdateGateGuard` service | Started if installed; not installed by default | Left running until the guard button removes it |
@@ -150,7 +160,12 @@ GitHub release.
   the first block; `snapshot.bak` keeps the last known-good copy, and an incomplete snapshot is
   rejected instead of trusted.
 * `status.ini` is published by the app, the guard and the CLI so the window can show task counters
-  without re-enumerating tasks on every repaint; it is rewritten only when it changes.
+  without re-enumerating tasks on every repaint; it is rewritten only when it changes. The counters
+  carry `tasks_measured_at` and `tasks_stale`, and a writer publishes the freshest measurement it
+  knows about rather than its own older in-memory copy.
+* `restore.req` and `restore.ack` carry a restore request and its verdict between the elevated app
+  and the SYSTEM guard. A request is single use, expires after five minutes, and is ignored unless
+  it sits in the locked state folder and the file itself is administrator-only.
 * `guard.log` is a small human-readable event log, shown as the last-event line in the window.
 * All state lives in `C:\ProgramData\UpdateGate`.
 
@@ -179,6 +194,20 @@ The guard runs the same executable with `--svc`, registered as:
   process activity.
 * **Unelevated `--status` undercounts.** It cannot read the protected Update Orchestrator tasks, so a
   low task count means "incomplete", not "nothing is disabled".
+* **A launch-protected service stays disabled.** `WaaSMedicSvc` carries `LaunchProtected=2`, and the
+  service manager refuses `ChangeServiceConfig` for it even for `LocalSystem`. The app does not write
+  its `Start` value into the registry behind the SCM, because that change cannot be verified until a
+  reboot; instead *Enable updates* reports `allowed` with an explicit exception and updates work
+  without that repair service. Check it with `sc qc WaaSMedicSvc` and
+  `reg query HKLM\SYSTEM\CurrentControlSet\Services\WaaSMedicSvc /v LaunchProtected`.
+* **The protected items need the guard.** Windows refuses the Update Orchestrator tasks and the
+  Medic service to an administrator token. With the guard installed, `--allow` hands the restore to
+  it and waits for the verdict; without it, the command restores what an administrator can, names
+  the refused tasks and exits 1 instead of claiming a complete restore.
+* **A restore request waits at most 30 seconds.** If the guard service is stopped and will not
+  start, or does not answer in time, `--block`/`--allow` exit 3 and the request is left in
+  `C:\ProgramData\UpdateGate\restore.req` for the guard to pick up when it can; it expires after
+  five minutes. Run `--status` before retrying.
 * **A partial block is reported as partial.** When a service or task refuses the change, the app
   keeps the gate but reports `partial` with the reasons and exits non-zero from the CLI instead of
   claiming a block.
@@ -195,6 +224,9 @@ The guard runs the same executable with `--svc`, registered as:
 | --- | --- |
 | `updategate.cpp` | The app: service and task control, snapshot/restore, guard loop, CLI, GDI+ UI, tray. |
 | `setup.cpp` | The installer wizard: install/uninstall, service registration, shortcut, ARP entry. |
+| `aclcheck.h` | Install-path and state-folder ACL policy, and the task/service name allowlists. |
+| `restore_handshake.h` | The restore request/verdict file format, its validation, and the caller's wait loop. |
+| `servicecfg.h` | Recovery actions and launch-protection queries, shared by the app and the installer. |
 | `resource.rc` / `setup.rc` | Icons, manifest, `VERSIONINFO` resources and the installer payload (app, icon, README). |
 | `version.h` | The single version source for the resources, the installer and the ARP entry. |
 | `build.bat` / `build_setup.bat` | One-shot MSVC builds (no project files needed). |

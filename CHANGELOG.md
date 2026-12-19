@@ -11,6 +11,16 @@ All notable changes to UpdateGate are documented here. Versions come from
 - `CHANGELOG.md` and `SECURITY.md`.
 - "What this actually changes" and "Known limitations" sections in both READMEs, based on measured
   behaviour rather than intent.
+- A restore handshake between the elevated app and the SYSTEM guard (`restore_handshake.h`):
+  `--block` / `--allow` write `restore.req` with an id and a five-minute expiry, ring a
+  user-defined service control, and wait for `restore.ack`; the guard validates the request (locked
+  state folder, administrator-only file, fresh, well formed), performs the restore as SYSTEM and
+  publishes the verdict. Exit codes: 0 applied and verified, 1 something was refused, 3 no verdict
+  within 30 s, 4 the guard refused the request.
+- `servicecfg.h` holds the guard's recovery actions and the launch-protection query, so the
+  installer and `--install-guard` register and verify the same block.
+- `status.ini` carries `tasks_measured_at` and `tasks_stale`, and the window shows the age of the
+  task counters instead of presenting them as current.
 
 ### Changed
 
@@ -39,7 +49,16 @@ All notable changes to UpdateGate are documented here. Versions come from
 - Tracked tasks now include `\Microsoft\Windows\InstallService\`; task counts are unique task
   names, not `schtasks` rows, and the guard enumerates them once per pass.
 - Service start types are changed through the service manager only and verified with
-  `QueryServiceConfigW`; the guard registers restart-on-failure recovery actions.
+  `QueryServiceConfigW`; the guard registers restart-on-failure recovery actions — and so does the
+  installer now, which 1.1.0 forgot.
+- `--allow` no longer fails on the items Windows keeps from an administrator token: the restore
+  runs in the guard as SYSTEM, and a launch-protected service (`WaaSMedicSvc`) that refuses
+  `ChangeServiceConfig` even for SYSTEM is reported as a documented exception instead of being
+  retried or written into the registry behind the SCM. The mode is `allowed` when everything
+  restorable is restored.
+- A guard pass that did not measure the tasks publishes the last measurement with its timestamp
+  marked stale instead of overwriting a fresher one with its own older in-memory counters (observed
+  in 1.1.0: `status.ini` said 23/23 while 19 tasks were disabled).
 - Local privilege boundary: the install folder must be Administrators-only before the guard service
   is registered, `C:\ProgramData\UpdateGate` is created with and verified against a protected
   SYSTEM/Administrators DACL, task and service names restored from state are checked against a

@@ -1,6 +1,7 @@
 ﻿// language: C++, file: setup.cpp, target: Windows 10/11 x64, MSVC
 // UpdateGate installer: embeds the app, installs service + shortcut + uninstall entry.
 #include "aclcheck.h"
+#include "servicecfg.h"
 #include <windows.h>
 #include <shellapi.h>
 #include <windowsx.h>
@@ -216,8 +217,15 @@ static bool install_service() {
         setup_log(L"service created");
         SERVICE_DESCRIPTIONW desc = {L"Keeps the Windows Update gate closed while UpdateGate is set to block."};
         ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc);
-        ok = StartServiceW(svc, 0, nullptr) != FALSE;
-        if (!ok) setup_log(L"start service failed");
+        // One registration function for the installer and --install-guard: 1.1.0
+        // registered the failure actions only from the app, so a silent install left
+        // the guard without recovery actions until someone ran --install-guard.
+        std::wstring recovery_why;
+        const bool recovery = ug_set_service_recovery(svc) && ug_verify_service_recovery(svc, &recovery_why);
+        if (!recovery) setup_log((L"register recovery actions failed: " + recovery_why).c_str());
+        const bool started = StartServiceW(svc, 0, nullptr) != FALSE;
+        if (!started) setup_log(L"start service failed");
+        ok = started && recovery;
         CloseServiceHandle(svc);
     } else if (GetLastError() == ERROR_SERVICE_EXISTS) {
         setup_log(L"service exists");
@@ -227,8 +235,12 @@ static bool install_service() {
                                                    SERVICE_NO_CHANGE, bin.c_str(), nullptr, nullptr,
                                                    nullptr, nullptr, nullptr, nullptr) != FALSE;
             if (!configured) setup_log(L"reconfigure service failed");
-            if (StartServiceW(existing, 0, nullptr) != FALSE) ok = configured;
-            else if (GetLastError() == ERROR_SERVICE_ALREADY_RUNNING) ok = configured;
+            std::wstring recovery_why;
+            const bool recovery =
+                ug_set_service_recovery(existing) && ug_verify_service_recovery(existing, &recovery_why);
+            if (!recovery) setup_log((L"register recovery actions failed: " + recovery_why).c_str());
+            if (StartServiceW(existing, 0, nullptr) != FALSE) ok = configured && recovery;
+            else if (GetLastError() == ERROR_SERVICE_ALREADY_RUNNING) ok = configured && recovery;
             else setup_log(L"start existing service failed");
             CloseServiceHandle(existing);
         } else {

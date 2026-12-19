@@ -195,6 +195,20 @@ inline bool ug_dir_acl_is_locked(const std::wstring& dir) {
     return locked;
 }
 
+// True when the directory is owned by SYSTEM, Administrators or TrustedInstaller.
+// An untrusted owner can rewrite the DACL at will, so such a folder never counts
+// as locked, and repairing it needs the ownership claim together with the DACL.
+inline bool ug_dir_owner_is_trusted(const std::wstring& dir) {
+    PSID owner = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (GetNamedSecurityInfoW(const_cast<LPWSTR>(dir.c_str()), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner,
+                              nullptr, nullptr, nullptr, &sd) != ERROR_SUCCESS)
+        return false;
+    const bool trusted = ug_sid_is_trusted(owner);
+    LocalFree(sd);
+    return trusted;
+}
+
 // Enables one privilege in the current token (used before taking ownership).
 inline bool ug_enable_privilege(const wchar_t* name) {
     HANDLE token = nullptr;
@@ -267,11 +281,13 @@ inline bool ug_secure_data_dir(const std::wstring& dir) {
         if (!created && create_error != ERROR_ALREADY_EXISTS) return false;
     }
     if (ug_dir_acl_is_locked(dir)) return true;
-    // The DACL may be open, inherited, or unreadable. Rebuild it; claim ownership
-    // when the folder is owned by someone outside the trusted three.
-    if (ug_set_data_dir_dacl(dir, false) && ug_dir_acl_is_locked(dir)) return true;
-    if (ug_set_data_dir_dacl(dir, true) && ug_dir_acl_is_locked(dir)) return true;
-    return false;
+    // The DACL may be open, inherited, or unreadable. Rebuild it, and claim
+    // ownership in the same call when the owner is not one of the trusted three:
+    // a DACL reset alone would leave a folder its owner can reopen, and a caller
+    // without the needed privilege should leave the folder untouched rather than
+    // half-repaired.
+    if (!ug_set_data_dir_dacl(dir, !ug_dir_owner_is_trusted(dir))) return false;
+    return ug_dir_acl_is_locked(dir);
 }
 
 // Service names that reach the SCM or the Services registry key. Windows service

@@ -24,10 +24,15 @@ jobs:
       - name: Smoke test the CLI
         shell: pwsh
         run: |
-          $out = & .\UpdateGate.exe --status
+          $statusPath = Join-Path $PWD 'status.txt'
+          $p = Start-Process -FilePath (Join-Path $PWD 'UpdateGate.exe') -ArgumentList '--status' `
+            -Wait -PassThru -NoNewWindow -RedirectStandardOutput $statusPath `
+            -RedirectStandardError (Join-Path $PWD 'status.err.txt')
+          $out = Get-Content $statusPath
           $out
-          if ($LASTEXITCODE -ne 0) {
-            throw "UpdateGate.exe --status exited with $LASTEXITCODE"
+          Get-Content (Join-Path $PWD 'status.err.txt')
+          if ($p.ExitCode -ne 0) {
+            throw "UpdateGate.exe --status exited with $($p.ExitCode)"
           }
           if (-not ($out -match '^mode: (blocked|allowed)$')) {
             throw "unexpected --status output"

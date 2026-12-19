@@ -1,0 +1,17 @@
+#pragma code_page(65001)
+#include <windows.h>
+
+#define IDI_SETUP 1
+IDI_SETUP ICON "app.ico"
+
+#define PAYLOAD_EXE 201
+#define PAYLOAD_ICO 202
+#define PAYLOAD_README 203
+
+PAYLOAD_EXE RCDATA "UpdateGate.exe"
+PAYLOAD_ICO RCDATA "app.ico"
+PAYLOAD_README RCDATA "README.fa.md"
+
+
+
+1 24 "app.manifest"

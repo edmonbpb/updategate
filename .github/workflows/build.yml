@@ -1,0 +1,32 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build app and installer
+        shell: cmd
+        run: build_setup.bat
+
+      - name: Report sizes
+        shell: pwsh
+        run: |
+          Get-Item UpdateGate.exe, UpdateGateSetup.exe |
+            Select-Object Name, Length |
+            Format-Table -AutoSize |
+            Out-String |
+            Write-Host
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UpdateGateSetup
+          path: UpdateGateSetup.exe
+          if-no-files-found: error

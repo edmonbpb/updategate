@@ -81,9 +81,11 @@ build.bat          :: compiles UpdateGate.exe (needs the MSVC environment)
 build_setup.bat    :: compiles UpdateGateSetup.exe, embedding the app + icons + README
 ```
 
-`build.bat` calls `vcvars64.bat` from the default Build Tools path; adjust the path if your toolchain
-lives elsewhere. `icon.ps1` and `tray_icon.ps1` regenerate `app.ico` / `tray.ico` (PowerShell +
-System.Drawing, multi-size, no external tools).
+Both scripts call `vs_env.bat` first, which finds the MSVC toolchain through `vswhere` (Visual Studio
+2022 / Build Tools) and falls back to the usual install paths. `icon.ps1` and `tray_icon.ps1`
+regenerate `app.ico` / `tray.ico` (PowerShell + System.Drawing, multi-size, no external tools).
+
+GitHub Actions builds the installer on every push and uploads it as an artifact.
 
 ## How it works
 

@@ -62,7 +62,9 @@ static std::wstring read_text(const std::wstring& path) {
 }
 
 static bool write_text(const std::wstring& path, const std::wstring& text) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+    // Temp file + atomic replace so readers never observe a truncated state file.
+    std::wstring temp = path + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+    HANDLE h = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                             FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     int need = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), nullptr, 0, nullptr, nullptr);
@@ -70,8 +72,17 @@ static bool write_text(const std::wstring& path, const std::wstring& text) {
     WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), data.data(), need, nullptr, nullptr);
     DWORD wrote = 0;
     BOOL ok = WriteFile(h, data.data(), (DWORD)data.size(), &wrote, nullptr);
+    if (ok) ok = FlushFileBuffers(h);
     CloseHandle(h);
-    return ok == TRUE;
+    if (!ok) {
+        DeleteFileW(temp.c_str());
+        return false;
+    }
+    if (!MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(temp.c_str());
+        return false;
+    }
+    return true;
 }
 
 static void log_line(const wchar_t* text) {
@@ -93,6 +104,12 @@ static void log_line(const wchar_t* text) {
     SetFilePointer(h, 0, nullptr, FILE_END);
     WriteFile(h, data.data(), (DWORD)data.size(), &wrote, nullptr);
     CloseHandle(h);
+}
+
+static void log_failure(const wchar_t* op, DWORD code) {
+    wchar_t buf[200];
+    swprintf_s(buf, L"%s failed (error %lu)", op, code);
+    log_line(buf);
 }
 
 static bool run_capture(const std::wstring& command, std::string& out) {
@@ -165,12 +182,17 @@ static bool service_state(const wchar_t* name, DWORD& state) {
     return ok;
 }
 
-static bool set_service_start(const wchar_t* name, DWORD start_type) {
+static bool set_service_start(const wchar_t* name, DWORD start_type, DWORD* error = nullptr) {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) return false;
+    if (!scm) {
+        if (error) *error = GetLastError();
+        return false;
+    }
     SC_HANDLE svc = OpenServiceW(scm, name, SERVICE_CHANGE_CONFIG | SERVICE_STOP | SERVICE_QUERY_STATUS);
     bool ok = false;
-    if (svc) {
+    if (!svc) {
+        if (error) *error = GetLastError();
+    } else {
         SERVICE_STATUS st = {};
         if (QueryServiceStatus(svc, &st) && st.dwCurrentState != SERVICE_STOPPED) {
             ControlService(svc, SERVICE_CONTROL_STOP, &st);
@@ -181,6 +203,7 @@ static bool set_service_start(const wchar_t* name, DWORD start_type) {
         }
         ok = ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, start_type, SERVICE_NO_CHANGE, nullptr,
                                   nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) != FALSE;
+        if (!ok && error) *error = GetLastError();
         CloseServiceHandle(svc);
     }
     CloseServiceHandle(scm);
@@ -188,18 +211,24 @@ static bool set_service_start(const wchar_t* name, DWORD start_type) {
 }
 
 
-static bool reg_set_service_start(const wchar_t* name, DWORD start) {
+static bool reg_set_service_start(const wchar_t* name, DWORD start, DWORD* error = nullptr) {
     std::wstring key = std::wstring(L"SYSTEM\\CurrentControlSet\\Services\\") + name;
     HKEY h = nullptr;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, key.c_str(), 0, KEY_SET_VALUE, &h) != ERROR_SUCCESS) return false;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, key.c_str(), 0, KEY_SET_VALUE, &h) != ERROR_SUCCESS) {
+        if (error) *error = GetLastError();
+        return false;
+    }
     bool ok = RegSetValueExW(h, L"Start", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&start), sizeof(start)) == ERROR_SUCCESS;
+    if (!ok && error) *error = GetLastError();
     RegCloseKey(h);
     return ok;
 }
 
-static bool force_service_start(const wchar_t* name, DWORD start) {
-    bool scm_ok = set_service_start(name, start);
-    bool reg_ok = reg_set_service_start(name, start);
+static bool force_service_start(const wchar_t* name, DWORD start, DWORD* error = nullptr) {
+    DWORD scm_error = 0, reg_error = 0;
+    bool scm_ok = set_service_start(name, start, &scm_error);
+    bool reg_ok = reg_set_service_start(name, start, &reg_error);
+    if (!scm_ok && !reg_ok && error) *error = scm_error ? scm_error : reg_error;
     return scm_ok || reg_ok;
 }
 
@@ -301,14 +330,45 @@ static bool reg_delete_value(HKEY root, const wchar_t* sub, const wchar_t* name)
 
 // ---------------------------------------------------------------- state
 
-static bool mode_blocked() {
-    std::wstring text = read_text(data_path(L"state.ini"));
-    return text.find(L"Mode=blocked") != std::wstring::npos;
+enum class gate_mode { allowed, partial, blocked };
+
+static const wchar_t* mode_text(gate_mode mode) {
+    return mode == gate_mode::blocked ? L"blocked" : mode == gate_mode::partial ? L"partial" : L"allowed";
 }
 
-static void set_mode(bool blocked) {
-    ensure_data_dir();
-    write_text(data_path(L"state.ini"), blocked ? L"Mode=blocked\n" : L"Mode=allowed\n");
+static gate_mode read_mode() {
+    std::wstring text = read_text(data_path(L"state.ini"));
+    if (text.find(L"Mode=blocked") != std::wstring::npos) return gate_mode::blocked;
+    if (text.find(L"Mode=partial") != std::wstring::npos) return gate_mode::partial;
+    return gate_mode::allowed;
+}
+
+static std::vector<std::wstring> read_mode_reasons() {
+    std::vector<std::wstring> reasons;
+    std::wstring text = read_text(data_path(L"state.ini"));
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t eol = text.find(L'\n', pos);
+        if (eol == std::wstring::npos) eol = text.size();
+        std::wstring line = text.substr(pos, eol - pos);
+        pos = eol + 1;
+        while (!line.empty() && line.back() == L'\r') line.pop_back();
+        if (line.rfind(L"Reason=", 0) == 0) reasons.push_back(line.substr(7));
+    }
+    return reasons;
+}
+
+// The guard keeps enforcing while the gate is blocked or only partly blocked.
+static bool mode_blocked() {
+    gate_mode mode = read_mode();
+    return mode == gate_mode::blocked || mode == gate_mode::partial;
+}
+
+static bool write_mode(gate_mode mode, const std::vector<std::wstring>& reasons) {
+    if (!ensure_data_dir()) return false;
+    std::wstring text = std::wstring(L"Mode=") + mode_text(mode) + L"\r\n";
+    for (const auto& reason : reasons) text += L"Reason=" + reason + L"\r\n";
+    return write_text(data_path(L"state.ini"), text);
 }
 
 // ---------------------------------------------------------------- snapshot
@@ -323,9 +383,20 @@ struct snapshot {
 
 static const wchar_t* k_gated_services[] = {L"wuauserv", L"UsoSvc", L"WaaSMedicSvc"};
 
-static snapshot load_snapshot() {
+static bool snapshot_complete(const snapshot& s) {
+    for (const wchar_t* name : k_gated_services) {
+        bool found = false;
+        for (const auto& [svc_name, start] : s.services) {
+            if (svc_name == name && start <= SERVICE_DISABLED) { found = true; break; }
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
+static snapshot load_snapshot_file(const wchar_t* leaf) {
     snapshot s;
-    std::wstring text = read_text(data_path(L"snapshot.ini"));
+    std::wstring text = read_text(data_path(leaf));
     if (text.empty()) return s;
     size_t pos = 0;
     while (pos < text.size()) {
@@ -350,11 +421,22 @@ static snapshot load_snapshot() {
             s.au_options.value = (DWORD)_wtoi(v.c_str());
         }
     }
-    s.valid = !s.services.empty();
+    s.valid = snapshot_complete(s);
     return s;
 }
 
-static void save_snapshot(const snapshot& s) {
+static snapshot load_snapshot(std::vector<std::wstring>* notes = nullptr) {
+    snapshot s = load_snapshot_file(L"snapshot.ini");
+    if (s.valid) return s;
+    snapshot backup = load_snapshot_file(L"snapshot.bak");
+    if (backup.valid) {
+        if (notes) notes->push_back(L"snapshot.ini missing or corrupt; recovered snapshot.bak");
+        return backup;
+    }
+    return s;
+}
+
+static bool save_snapshot(const snapshot& s) {
     std::wstring text = L"# UpdateGate snapshot - original state before the first block\r\n";
     for (const auto& [name, start] : s.services) {
         text += L"svc=" + name + L"=" + std::to_wstring(start) + L"\r\n";
@@ -366,7 +448,10 @@ static void save_snapshot(const snapshot& s) {
             (s.no_auto_update.exists ? std::to_wstring(s.no_auto_update.value) : L"absent") + L"\r\n";
     text += std::wstring(L"reg_auoptions=") +
             (s.au_options.exists ? std::to_wstring(s.au_options.value) : L"absent") + L"\r\n";
-    write_text(data_path(L"snapshot.ini"), text);
+    // Keep the last known-good snapshot as a fallback, then replace atomically.
+    snapshot current = load_snapshot_file(L"snapshot.ini");
+    if (current.valid) CopyFileW(data_path(L"snapshot.ini").c_str(), data_path(L"snapshot.bak").c_str(), FALSE);
+    return write_text(data_path(L"snapshot.ini"), text);
 }
 
 static snapshot take_snapshot() {
@@ -386,7 +471,15 @@ static snapshot take_snapshot() {
 
 struct op_result {
     bool ok = true;
+    std::wstring summary;
     std::vector<std::wstring> notes;
+    std::vector<std::wstring> failures;
+    void note(const std::wstring& text) { notes.push_back(text); }
+    void fail(const std::wstring& text) {
+        ok = false;
+        notes.push_back(text);
+        failures.push_back(text);
+    }
 };
 
 static int g_tasks_disabled = 0;
@@ -394,90 +487,263 @@ static int g_tasks_total = 0;
 static void refresh_task_counters();
 static void write_status_file();
 
+struct assessment {
+    gate_mode mode = gate_mode::allowed;
+    int services_total = 0;
+    int services_disabled = 0;
+    int tasks_total = 0;
+    int tasks_enabled = 0;
+    std::vector<std::wstring> reasons;
+};
+
+static assessment assess_state(const std::vector<task_info>& tasks) {
+    assessment a;
+    for (const wchar_t* name : k_gated_services) {
+        DWORD start = 0;
+        if (!service_start_type(name, start)) {
+            a.reasons.push_back(std::wstring(L"service ") + name + L": state unknown");
+            continue;
+        }
+        a.services_total++;
+        if (start == SERVICE_DISABLED) a.services_disabled++;
+        else a.reasons.push_back(std::wstring(L"service ") + name + L": start type " + std::to_wstring(start));
+    }
+    a.tasks_total = (int)tasks.size();
+    for (const auto& t : tasks) {
+        if (t.status == L"Disabled") continue;
+        a.tasks_enabled++;
+        if (a.reasons.size() < 6) a.reasons.push_back(L"task enabled: " + t.name);
+    }
+    if (a.services_total == 3 && a.services_disabled == 3 && a.tasks_total > 0 && a.tasks_enabled == 0) {
+        a.mode = gate_mode::blocked;
+        a.reasons.clear();
+    } else if (a.services_total == 3 && a.services_disabled == 0 && a.tasks_total > 0 &&
+               a.tasks_enabled == a.tasks_total) {
+        a.mode = gate_mode::allowed;
+        a.reasons.clear();
+    } else {
+        a.mode = gate_mode::partial;
+        if (a.reasons.empty()) a.reasons.push_back(L"not every gated service or update task could be verified");
+    }
+    return a;
+}
+
+static gate_mode display_mode(const assessment& a) {
+    if (a.mode == gate_mode::blocked) return gate_mode::blocked;
+    if (read_mode() == gate_mode::allowed && a.services_total == 3 && a.services_disabled == 0)
+        return gate_mode::allowed;
+    return gate_mode::partial;
+}
+
 static op_result apply_block() {
     op_result r;
     ensure_data_dir();
-    snapshot snap = load_snapshot();
+    snapshot snap = load_snapshot(&r.notes);
     if (!snap.valid) {
         snap = take_snapshot();
-        save_snapshot(snap);
-        r.notes.push_back(L"snapshot saved");
+        if (!snapshot_complete(snap)) r.note(L"snapshot incomplete - restore will fall back to Windows defaults");
+        if (save_snapshot(snap)) r.note(L"snapshot saved");
+        else r.note(L"snapshot could not be saved - restore will fall back to Windows defaults");
     }
     for (const wchar_t* name : k_gated_services) {
-        if (!force_service_start(name, SERVICE_DISABLED)) {
-            r.notes.push_back(std::wstring(L"service ") + name + L": change refused (protected?)");
+        DWORD error = 0;
+        force_service_start(name, SERVICE_DISABLED, &error);
+        DWORD measured = 0;
+        bool known = service_start_type(name, measured);
+        if (known && measured == SERVICE_DISABLED) {
+            r.note(std::wstring(L"service ") + name + L": stopped and disabled");
+        } else if (known) {
+            wchar_t buf[64];
+            swprintf_s(buf, L" (error %lu)", error);
+            r.fail(std::wstring(L"service ") + name + L": still start type " + std::to_wstring(measured) + buf);
+            log_failure(name, error);
         } else {
-            r.notes.push_back(std::wstring(L"service ") + name + L": stopped and disabled");
+            r.fail(std::wstring(L"service ") + name + L": state could not be verified");
         }
     }
     for (const auto& t : enumerate_update_tasks()) {
         if (t.status == L"Disabled") continue;
-        if (task_set_enabled(t.name, false)) r.notes.push_back(L"task disabled: " + t.name);
-        else r.notes.push_back(L"task refused: " + t.name);
+        if (task_set_enabled(t.name, false)) r.note(L"task disabled: " + t.name);
+        else r.fail(L"task refused: " + t.name);
     }
-    if (reg_write_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"NoAutoUpdate", 1)) r.notes.push_back(L"policy NoAutoUpdate=1");
-    if (reg_write_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"AUOptions", 1)) r.notes.push_back(L"policy AUOptions=1");
-    set_mode(true);
+    if (reg_write_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"NoAutoUpdate", 1)) r.note(L"policy NoAutoUpdate=1");
+    else r.note(L"policy NoAutoUpdate could not be written");
+    if (reg_write_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"AUOptions", 1)) r.note(L"policy AUOptions=1");
+    else r.note(L"policy AUOptions could not be written");
     refresh_task_counters();
-    write_status_file();
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (scm) {
         SC_HANDLE svc = OpenServiceW(scm, GUARD_SERVICE, SERVICE_START | SERVICE_QUERY_STATUS);
         if (svc) {
-            r.notes.push_back(L"guard service: enforcing the SYSTEM-owned items");
+            r.note(L"guard service: enforcing the SYSTEM-owned items");
             StartServiceW(svc, 0, nullptr);
             CloseServiceHandle(svc);
         } else {
-            r.notes.push_back(L"guard service not installed - SYSTEM-owned tasks were refused, install it for full coverage");
+            r.note(L"guard service not installed - SYSTEM-owned tasks were refused, install it for full coverage");
         }
         CloseServiceHandle(scm);
     }
-    log_line(L"block applied");
+    assessment a = assess_state(enumerate_update_tasks());
+    gate_mode derived = a.mode == gate_mode::blocked ? gate_mode::blocked : gate_mode::partial;
+    if (write_mode(derived, a.reasons)) {
+        r.summary = std::wstring(L"mode: ") + mode_text(derived);
+        r.note(r.summary);
+    } else {
+        r.fail(L"state file could not be written");
+    }
+    if (derived != gate_mode::blocked) r.ok = false;
+    write_status_file();
+    log_line(derived == gate_mode::blocked ? L"block applied" : L"block incomplete");
     return r;
+}
+
+static const std::pair<const wchar_t*, DWORD> k_default_starts[] = {
+    {L"wuauserv", SERVICE_DEMAND_START},
+    {L"UsoSvc", SERVICE_AUTO_START},
+    {L"WaaSMedicSvc", SERVICE_DEMAND_START},
+};
+
+static bool updates_gated() {
+    for (const wchar_t* name : k_gated_services) {
+        DWORD start = 0;
+        if (service_start_type(name, start) && start == SERVICE_DISABLED) return true;
+    }
+    return false;
+}
+
+static bool recovery_needed() {
+    if (GetFileAttributesW(data_path(L"state.ini").c_str()) != INVALID_FILE_ATTRIBUTES) return true;
+    if (GetFileAttributesW(data_path(L"snapshot.ini").c_str()) != INVALID_FILE_ATTRIBUTES) return true;
+    if (GetFileAttributesW(data_path(L"snapshot.bak").c_str()) != INVALID_FILE_ATTRIBUTES) return true;
+    return updates_gated();
+}
+
+struct restore_plan {
+    std::vector<std::pair<std::wstring, DWORD>> services;
+    std::vector<std::pair<std::wstring, std::wstring>> tasks;
+    reg_value no_auto_update = {false, 0};
+    reg_value au_options = {false, 0};
+    bool from_snapshot = false;
+};
+
+static restore_plan build_restore_plan(op_result& r) {
+    restore_plan plan;
+    snapshot snap = load_snapshot(&r.notes);
+    if (snap.valid) {
+        plan.services = snap.services;
+        plan.tasks = snap.tasks;
+        plan.no_auto_update = snap.no_auto_update;
+        plan.au_options = snap.au_options;
+        plan.from_snapshot = true;
+        return plan;
+    }
+    r.note(L"no valid snapshot - restoring Windows Update defaults (wuauserv=3, UsoSvc=2, WaaSMedicSvc=3)");
+    for (const auto& [name, start] : k_default_starts) plan.services.push_back({name, start});
+    return plan;
 }
 
 static op_result apply_allow() {
     op_result r;
-    set_mode(false);
-    snapshot snap = load_snapshot();
-    if (!snap.valid) {
-        r.notes.push_back(L"no snapshot found - nothing recorded to restore");
+    ensure_data_dir();
+    const std::wstring disabled_text = L"Disabled";
+    if (!recovery_needed()) {
+        r.note(L"no snapshot found - nothing recorded to restore");
+        if (write_mode(gate_mode::allowed, {})) {
+            r.summary = L"mode: allowed";
+            r.note(r.summary);
+        } else {
+            r.fail(L"state file could not be written");
+        }
+        refresh_task_counters();
+        write_status_file();
+        log_line(L"allow applied (nothing to restore)");
+        return r;
+    }
+    restore_plan plan = build_restore_plan(r);
+    for (const auto& [name, start] : plan.services) {
+        DWORD error = 0;
+        force_service_start(name.c_str(), start, &error);
+        DWORD measured = 0;
+        bool known = service_start_type(name.c_str(), measured);
+        if (known && measured == start) {
+            r.note(L"service " + name + L": start type " + std::to_wstring(start));
+        } else if (known) {
+            wchar_t buf[64];
+            swprintf_s(buf, L" (error %lu)", error);
+            r.fail(L"service " + name + L": restore failed, start type " + std::to_wstring(measured) + buf);
+            log_failure(name.c_str(), error);
+        } else {
+            r.fail(L"service " + name + L": state could not be verified");
+        }
+    }
+    auto recorded_disabled = [&](const std::wstring& name) {
+        for (const auto& [task_name, status] : plan.tasks) {
+            if (task_name == name) return status == disabled_text;
+        }
+        return false;
+    };
+    bool have_task_records = !plan.tasks.empty();
+    for (const auto& t : enumerate_update_tasks()) {
+        if (t.status != disabled_text) continue;
+        if (recorded_disabled(t.name)) continue;
+        if (task_set_enabled(t.name, true)) {
+            r.note(have_task_records ? L"task enabled: " + t.name
+                                     : L"task enabled (not recorded in snapshot): " + t.name);
+        } else {
+            r.fail(L"task " + t.name + L": enable refused");
+        }
+    }
+    auto restore_policy = [&](const wchar_t* name, const reg_value& original) {
+        if (original.exists) {
+            if (reg_write_dword(HKEY_LOCAL_MACHINE, AU_KEY, name, original.value))
+                r.note(std::wstring(L"policy ") + name + L"=" + std::to_wstring(original.value));
+            else
+                r.fail(std::wstring(L"policy ") + name + L": restore failed");
+        } else {
+            reg_value now = reg_read_dword(HKEY_LOCAL_MACHINE, AU_KEY, name);
+            if (!now.exists) r.note(std::wstring(L"policy ") + name + L": absent");
+            else if (reg_delete_value(HKEY_LOCAL_MACHINE, AU_KEY, name))
+                r.note(std::wstring(L"policy ") + name + L": removed");
+            else
+                r.fail(std::wstring(L"policy ") + name + L": could not be removed");
+        }
+    };
+    if (plan.from_snapshot) {
+        restore_policy(L"NoAutoUpdate", plan.no_auto_update);
+        restore_policy(L"AUOptions", plan.au_options);
     } else {
-        for (const auto& [name, start] : snap.services) {
-            if (force_service_start(name.c_str(), start)) r.notes.push_back(L"service " + name + L": start type " + std::to_wstring(start));
-            else r.notes.push_back(L"service " + name + L": restore refused");
-        }
-        for (const auto& [name, status] : snap.tasks) {
-            bool was_enabled = status != L"Disabled";
-            if (was_enabled && task_set_enabled(name, true)) r.notes.push_back(L"task enabled: " + name);
-        }
-        if (snap.no_auto_update.exists)
-            reg_write_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"NoAutoUpdate", snap.no_auto_update.value);
-        else
-            reg_delete_value(HKEY_LOCAL_MACHINE, AU_KEY, L"NoAutoUpdate");
-        if (snap.au_options.exists)
-            reg_write_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"AUOptions", snap.au_options.value);
-        else
-            reg_delete_value(HKEY_LOCAL_MACHINE, AU_KEY, L"AUOptions");
-        r.notes.push_back(L"policies restored");
+        restore_policy(L"NoAutoUpdate", {false, 0});
+        restore_policy(L"AUOptions", {false, 0});
+        r.note(L"policies reset to Windows defaults");
     }
     start_service(L"wuauserv");
     start_service(L"UsoSvc");
+    for (const auto& t : enumerate_update_tasks()) {
+        if (t.status == disabled_text && !recorded_disabled(t.name)) {
+            r.fail(L"task still disabled: " + t.name);
+        }
+    }
+    if (r.ok) {
+        if (write_mode(gate_mode::allowed, {})) {
+            r.summary = L"mode: allowed";
+            r.note(r.summary);
+        } else {
+            r.fail(L"state file could not be written");
+        }
+    } else {
+        r.summary = L"mode unchanged - restore incomplete";
+        r.note(r.summary);
+    }
     refresh_task_counters();
     write_status_file();
-    log_line(L"allow applied");
+    log_line(r.ok ? L"allow applied" : L"allow incomplete");
     return r;
 }
-
-
-
-static void refresh_task_counters();
-static void write_status_file();
 
 static void write_status_file() {
     ensure_data_dir();
     std::wstring text;
-    text += std::wstring(L"mode=") + (mode_blocked() ? L"blocked" : L"allowed") + L"\r\n";
+    text += std::wstring(L"mode=") + mode_text(read_mode()) + L"\r\n";
     for (const wchar_t* name : k_gated_services) {
         DWORD start = 0;
         service_start_type(name, start);
@@ -525,9 +791,15 @@ static void enforce_quiet(bool full) {
 
 static std::wstring status_report(bool compact, bool persian = false) {
     std::wstring out;
-    bool blocked = mode_blocked();
-    out += persian ? (blocked ? L"حالت: قفل\r\n" : L"حالت: آزاد\r\n")
-                    : (blocked ? L"mode: blocked\r\n" : L"mode: allowed\r\n");
+    assessment a = assess_state(enumerate_update_tasks());
+    gate_mode mode = display_mode(a);
+    out += persian ? (mode == gate_mode::blocked ? L"حالت: قفل\r\n" :
+                      mode == gate_mode::partial ? L"حالت: ناقص\r\n" : L"حالت: آزاد\r\n")
+                   : (mode == gate_mode::blocked ? L"mode: blocked\r\n" :
+                      mode == gate_mode::partial ? L"mode: partial\r\n" : L"mode: allowed\r\n");
+    if (mode == gate_mode::partial) {
+        for (const auto& reason : a.reasons) out += L"reason: " + reason + L"\r\n";
+    }
     for (const wchar_t* name : k_gated_services) {
         DWORD start = 0, state = 0;
         service_start_type(name, start);
@@ -543,9 +815,8 @@ static std::wstring status_report(bool compact, bool persian = false) {
     reg_value auo = reg_read_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"AUOptions");
     out += std::wstring(L"policy NoAutoUpdate: ") + (nau.exists ? std::to_wstring(nau.value) : L"absent") + L"\r\n";
     out += std::wstring(L"policy AUOptions: ") + (auo.exists ? std::to_wstring(auo.value) : L"absent") + L"\r\n";
-    int disabled = 0, total = 0;
-    for (const auto& t : enumerate_update_tasks()) { total++; if (t.status == L"Disabled") disabled++; }
-    out += L"tasks: " + std::to_wstring(disabled) + L"/" + std::to_wstring(total) + L" disabled\r\n";
+    out += L"tasks: " + std::to_wstring(a.tasks_total - a.tasks_enabled) + L"/" +
+           std::to_wstring(a.tasks_total) + L" disabled\r\n";
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (scm) {
         SC_HANDLE svc = OpenServiceW(scm, GUARD_SERVICE, SERVICE_QUERY_STATUS);
@@ -612,39 +883,83 @@ static int run_as_service() {
 
 // ---------------------------------------------------------------- guard install
 
-static bool guard_install() {
+static op_result guard_install() {
+    op_result r;
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
-    if (!scm) return false;
+    if (!scm) {
+        DWORD error = GetLastError();
+        wchar_t buf[160];
+        swprintf_s(buf, L"guard service: cannot open the service manager (error %lu)", error);
+        log_failure(L"guard install", error);
+        r.fail(buf);
+        r.summary = L"guard service: install failed";
+        return r;
+    }
     std::wstring bin = L"\"" + g_exe_path + L"\" --svc";
     SC_HANDLE svc = CreateServiceW(scm, GUARD_SERVICE, L"UpdateGate Update Guard",
                                    SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS,
                                    SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, bin.c_str(),
                                    nullptr, nullptr, nullptr, L"LocalSystem", nullptr);
+    DWORD last_error = 0;
     bool ok = false;
     if (svc) {
         SERVICE_DESCRIPTIONW desc = {L"Keeps the Windows Update gate closed while UpdateGate is set to block."};
         ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc);
         ok = StartServiceW(svc, 0, nullptr) != FALSE;
+        if (!ok) last_error = GetLastError();
         CloseServiceHandle(svc);
     } else if (GetLastError() == ERROR_SERVICE_EXISTS) {
         SC_HANDLE existing = OpenServiceW(scm, GUARD_SERVICE, SERVICE_ALL_ACCESS);
         if (existing) {
-            ok = ChangeServiceConfigW(existing, SERVICE_NO_CHANGE, SERVICE_AUTO_START, SERVICE_NO_CHANGE,
-                                      bin.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr, L"UpdateGate Update Guard") != FALSE;
-            ok = StartServiceW(existing, 0, nullptr) != FALSE || ok;
+            bool configured = ChangeServiceConfigW(existing, SERVICE_NO_CHANGE, SERVICE_AUTO_START,
+                                                   SERVICE_NO_CHANGE, bin.c_str(), nullptr, nullptr,
+                                                   nullptr, nullptr, nullptr,
+                                                   L"UpdateGate Update Guard") != FALSE;
+            if (!configured) last_error = GetLastError();
+            if (StartServiceW(existing, 0, nullptr) != FALSE) ok = configured;
+            else {
+                DWORD start_error = GetLastError();
+                if (start_error == ERROR_SERVICE_ALREADY_RUNNING) ok = configured;
+                else if (!last_error) last_error = start_error;
+            }
             CloseServiceHandle(existing);
+        } else {
+            last_error = GetLastError();
         }
+    } else {
+        last_error = GetLastError();
     }
     CloseServiceHandle(scm);
-    log_line(ok ? L"guard service installed" : L"guard service install failed");
-    return ok;
+    if (ok) {
+        r.summary = L"guard service: installed and running";
+        r.note(r.summary);
+        log_line(L"guard service installed");
+    } else {
+        if (!last_error) last_error = GetLastError();
+        wchar_t buf[160];
+        swprintf_s(buf, L"guard service: install failed (error %lu)", last_error);
+        log_failure(L"guard install", last_error);
+        r.fail(buf);
+        r.summary = L"guard service: install failed";
+    }
+    return r;
 }
 
-static bool guard_remove() {
+static op_result guard_remove() {
+    op_result r;
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
-    if (!scm) return false;
+    if (!scm) {
+        DWORD error = GetLastError();
+        wchar_t buf[160];
+        swprintf_s(buf, L"guard service: cannot open the service manager (error %lu)", error);
+        log_failure(L"guard remove", error);
+        r.fail(buf);
+        r.summary = L"guard service: remove failed";
+        return r;
+    }
     SC_HANDLE svc = OpenServiceW(scm, GUARD_SERVICE, SERVICE_ALL_ACCESS);
     bool ok = false;
+    DWORD last_error = 0;
     if (svc) {
         SERVICE_STATUS st = {};
         ControlService(svc, SERVICE_CONTROL_STOP, &st);
@@ -653,11 +968,25 @@ static bool guard_remove() {
             Sleep(200);
         }
         ok = DeleteService(svc) != FALSE;
+        if (!ok) last_error = GetLastError();
         CloseServiceHandle(svc);
+    } else {
+        last_error = GetLastError();
     }
     CloseServiceHandle(scm);
-    log_line(ok ? L"guard service removed" : L"guard service remove failed");
-    return ok;
+    if (ok) {
+        r.summary = L"guard service: removed";
+        r.note(r.summary);
+        log_line(L"guard service removed");
+    } else {
+        if (!last_error) last_error = GetLastError();
+        wchar_t buf[160];
+        swprintf_s(buf, L"guard service: remove failed (error %lu)", last_error);
+        log_failure(L"guard remove", last_error);
+        r.fail(buf);
+        r.summary = L"guard service: remove failed";
+    }
+    return r;
 }
 
 // ---------------------------------------------------------------- UI (custom drawn)
@@ -681,12 +1010,16 @@ struct svc_state {
 };
 
 struct model {
-    bool blocked = false;
+    gate_mode mode = gate_mode::allowed;
+    gate_mode intent = gate_mode::allowed;
     svc_state wu, uso, medic;
     int tasks_disabled = 0;
     int tasks_total = 0;
     bool guard_installed = false;
     bool guard_running = false;
+    bool has_result = false;
+    bool last_ok = true;
+    std::vector<std::wstring> notes;
     std::wstring clock;
     std::wstring last_update;
     std::wstring last_log;
@@ -700,6 +1033,7 @@ static const Color k_text(0xE7, 0xEB, 0xF1);
 static const Color k_sub(0x8C, 0x95, 0xA4);
 static const Color k_green(0x2B, 0xD5, 0x76);
 static const Color k_red(0xE5, 0x48, 0x4D);
+static const Color k_amber(0xF2, 0xA6, 0x3B);
 static const Color k_blue(0x4C, 0x8D, 0xF6);
 static const Color k_dim(0x3A, 0x41, 0x4D);
 static const Color k_dim_a(0x6C, 0x76, 0x86);
@@ -746,12 +1080,6 @@ static void dot(Graphics& g, float x, float y, float radius, const Color& color)
     g.FillEllipse(&brush, S(x) - S(radius), S(y) - S(radius), S(radius * 2), S(radius * 2));
 }
 
-static std::wstring service_phrase(const svc_state& s) {
-    if (!s.ok) return L"نامشخص";
-    if (s.start == SERVICE_DISABLED || s.state == SERVICE_STOPPED) return L"غیرفعال";
-    return L"فعال";
-}
-
 static Color service_dot(const svc_state& s) {
     if (!s.ok) return k_dim;
     return s.start == SERVICE_DISABLED ? k_red : k_green;
@@ -775,7 +1103,7 @@ static std::wstring last_successful_update() {
 }
 
 static void read_model(model& m) {
-    m.blocked = mode_blocked();
+    m.intent = read_mode();
     m.wu.start = 0; m.wu.state = 0;
     m.wu.ok = service_start_type(L"wuauserv", m.wu.start) && service_state(L"wuauserv", m.wu.state);
     m.uso.ok = service_start_type(L"UsoSvc", m.uso.start) && service_state(L"UsoSvc", m.uso.state);
@@ -792,6 +1120,28 @@ static void read_model(model& m) {
             pos = eol + 1;
             if (line.rfind(L"tasks_disabled=", 0) == 0) m.tasks_disabled = _wtoi(line.c_str() + 15);
             else if (line.rfind(L"tasks_total=", 0) == 0) m.tasks_total = _wtoi(line.c_str() + 12);
+        }
+    }
+    bool services_known = m.wu.ok && m.uso.ok && m.medic.ok;
+    bool all_disabled = services_known && m.wu.start == SERVICE_DISABLED &&
+                        m.uso.start == SERVICE_DISABLED && m.medic.start == SERVICE_DISABLED;
+    bool any_disabled = (m.wu.ok && m.wu.start == SERVICE_DISABLED) ||
+                        (m.uso.ok && m.uso.start == SERVICE_DISABLED) ||
+                        (m.medic.ok && m.medic.start == SERVICE_DISABLED);
+    bool tasks_all_disabled = m.tasks_total > 0 && m.tasks_disabled == m.tasks_total;
+    if (all_disabled && tasks_all_disabled) m.mode = gate_mode::blocked;
+    else if (services_known && !any_disabled && m.intent == gate_mode::allowed) m.mode = gate_mode::allowed;
+    else m.mode = gate_mode::partial;
+    if (!m.has_result) {
+        m.notes.clear();
+        if (m.mode == gate_mode::partial) {
+            m.notes = read_mode_reasons();
+            if (m.notes.empty()) {
+                if (!services_known) m.notes.push_back(L"service state could not be read");
+                if (any_disabled && !all_disabled) m.notes.push_back(L"only some update services are disabled");
+                if (m.tasks_total > 0 && m.tasks_disabled < m.tasks_total)
+                    m.notes.push_back(L"some tracked update tasks are still enabled");
+            }
         }
     }
     m.guard_installed = false;
@@ -815,7 +1165,6 @@ static void read_model(model& m) {
     m.last_update = last_successful_update();
     m.last_log.clear();
     std::wstring log = read_text(data_path(L"guard.log"));
-    size_t pos = log.find_last_of(L'\n', log.size() ? log.size() - 2 : 0);
     if (!log.empty()) {
         size_t end = log.find_last_of(L'\n');
         size_t begin = end == std::wstring::npos ? 0 : log.find_last_of(L'\n', end ? end - 1 : 0);
@@ -831,22 +1180,22 @@ struct hit {
 
 static std::wstring signature(const model& m) {
     wchar_t buf[192];
-    swprintf_s(buf, L"%d|%u|%u|%u|%d|%d|%d|%d|%s|%s",
-               m.blocked ? 1 : 0, m.wu.start, m.uso.start, m.medic.start,
+    swprintf_s(buf, L"%d|%u|%u|%u|%d|%d|%d|%d|%s|%d|%d",
+               (int)m.mode, m.wu.start, m.uso.start, m.medic.start,
                m.tasks_disabled, m.tasks_total, m.guard_installed ? 1 : 0, m.guard_running ? 1 : 0,
-               m.clock.c_str(), m.wu.ok ? L"1" : L"0");
+               m.clock.c_str(), m.wu.ok ? 1 : 0, (int)m.notes.size());
     return buf;
 }
 
-static void draw(Graphics& g, float w, float h, const model& m, int hover) {
+static void draw(Graphics& g, float w, const model& m, int hover) {
     g.Clear(k_bg);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
 
     float pad = 28;
     float card_w = w - pad * 2;
-    bool wu_blocked = m.wu.ok && m.wu.start == SERVICE_DISABLED;
-    bool locked = m.blocked;
+    bool locked = m.mode == gate_mode::blocked;
+    bool open = m.mode == gate_mode::allowed;
 
     label(g, L"UpdateGate", R(pad, 14, 300, 36), 25, k_text, true);
     label(g, L"کنترل آپدیت ویندوز", R(pad, 50, card_w, 18), 12, k_sub, false, true);
@@ -854,11 +1203,16 @@ static void draw(Graphics& g, float w, float h, const model& m, int hover) {
 
     RectF hero = R(pad, 76, card_w, 104);
     fill_round(g, hero, 12 * g_scale, k_card, k_border);
-    label(g, locked ? L"آپدیت‌های ویندوز قفل است" : L"آپدیت‌های ویندوز باز است",
-          R(pad + 24, 100, card_w - 48, 32), 20, locked ? k_red : k_green, true, true);
-    label(g, locked ? L"ویندوز نمی‌تواند به‌روزرسانی نصب کند. برای اجازه دادن، دکمه‌ی سبز را بزن."
-                     : L"ویندوز می‌تواند به‌روزرسانی نصب کند. برای بستن، دکمه‌ی قرمز را بزن.",
-          R(pad + 24, 140, card_w - 48, 20), 12, k_sub, false, true);
+    const wchar_t* hero_title = locked ? L"آپدیت‌های ویندوز قفل است" :
+                                open ? L"آپدیت‌های ویندوز باز است" :
+                                (m.has_result && !m.last_ok) ? L"عملیات کامل نشد" :
+                                (m.intent == gate_mode::allowed ? L"آزادسازی کامل نشد" : L"قفل به‌طور کامل اعمال نشد");
+    const wchar_t* hero_body = locked ? L"ویندوز نمی‌تواند به‌روزرسانی نصب کند. برای اجازه دادن، دکمه‌ی سبز را بزن." :
+                               open ? L"ویندوز می‌تواند به‌روزرسانی نصب کند. برای بستن، دکمه‌ی قرمز را بزن." :
+                               L"وضعیت ناقص است؛ بخشی از سرویس‌ها یا تسک‌های آپدیت در وضعیت مورد انتظار نیستند.";
+    Color hero_color = locked ? k_red : open ? k_green : k_amber;
+    label(g, hero_title, R(pad + 24, 100, card_w - 48, 32), 20, hero_color, true, true);
+    label(g, hero_body, R(pad + 24, 140, card_w - 48, 20), 12, k_sub, false, true);
 
     float half = (card_w - 14) / 2;
     auto button = [&](float x, float y, float w_, float h_, const std::wstring& text, const Color& fill, int id) {
@@ -882,7 +1236,7 @@ static void draw(Graphics& g, float w, float h, const model& m, int hover) {
         {L"سرویس محافظ به‌روزرسانی", L"WaaSMedicSvc", &m.medic},
     };
     for (int i = 0; i < 3; i++) {
-        float y = 282 + i * 30;
+        float y = 282.0f + (float)i * 30.0f;
         dot(g, pad + 24, y + 8, 5, service_dot(*rows[i].st));
         label(g, rows[i].fa, R(pad + 40, y, 260, 20), 13, k_text, false, true, StringAlignmentFar);
         bool enabled = rows[i].st->ok && rows[i].st->start != SERVICE_DISABLED;
@@ -906,13 +1260,33 @@ static void draw(Graphics& g, float w, float h, const model& m, int hover) {
     fill_round(g, log_card, 10 * g_scale, k_card, Color(0, 0, 0, 0));
     std::wstring tail = m.last_log;
     label(g, tail.empty() ? L"رویدادی ثبت نشده" : tail, R(pad + 14, 470, card_w - 28, 18), 11, k_dim_a, false);
+
+    RectF notes_card = R(pad, 504, card_w, 96);
+    fill_round(g, notes_card, 10 * g_scale, k_card, k_border);
+    bool failed = m.has_result && !m.last_ok;
+    const wchar_t* notes_title = failed ? L"نتیجه‌ی آخرین عملیات: ناقص" :
+                                 m.has_result ? L"نتیجه‌ی آخرین عملیات: موفق" :
+                                 m.mode == gate_mode::partial ? L"دلیل وضعیت ناقص" : L"گزارش وضعیت";
+    Color title_color = failed ? k_red : (!m.has_result && m.mode == gate_mode::partial) ? k_amber : k_sub;
+    label(g, notes_title, R(pad + 16, 512, card_w - 32, 18), 11, title_color, true, true, StringAlignmentFar);
+    int shown = (int)m.notes.size();
+    if (shown > 4) shown = 4;
+    for (int i = 0; i < shown; i++) {
+        std::wstring line = m.notes[i];
+        if (line.size() > 108) line = line.substr(0, 105) + L"...";
+        label(g, line, R(pad + 16, 532.0f + (float)i * 17.0f, card_w - 32, 16), 10.5f, k_dim_a, false, false);
+    }
+    if (shown == 0) {
+        label(g, L"خطا یا هشداری ثبت نشده است.", R(pad + 16, 532, card_w - 32, 16), 10.5f, k_dim_a, false, true,
+              StringAlignmentFar);
+    }
 }
 
 struct geometry {
     RectF block, allow, install, remove;
 };
 
-static geometry layout(const model& m) {
+static geometry layout() {
     float pad = 28;
     float card_w = 720 - pad * 2;
     float half = (card_w - 14) / 2;
@@ -939,6 +1313,19 @@ static int hit_test(const geometry& geo, float x, float y) {
 static ui::model g_model;
 static int g_hover = 0;
 static std::wstring g_sig;
+
+static void record_result(const op_result& r) {
+    g_model.has_result = true;
+    g_model.last_ok = r.ok;
+    g_model.notes.clear();
+    if (!r.summary.empty()) g_model.notes.push_back(r.summary);
+    if (!r.ok) {
+        for (const auto& failure : r.failures) {
+            if (g_model.notes.size() >= 4) break;
+            g_model.notes.push_back(failure);
+        }
+    }
+}
 
 #define WM_TRAY_MSG (WM_APP + 10)
 #define WM_SHOW_APP (WM_APP + 11)
@@ -1030,13 +1417,13 @@ static LRESULT WINAPI ui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RECT client = {};
         GetClientRect(hwnd, &client);
         Graphics g(dc);
-        ui::draw(g, (float)client.right / g_scale, (float)client.bottom / g_scale, g_model, g_hover);
+        ui::draw(g, (float)client.right / g_scale, g_model, g_hover);
         EndPaint(hwnd, &ps);
         return 0;
     }
     case WM_MOUSEMOVE: {
         float x = (float)GET_X_LPARAM(lp) / g_scale, y = (float)GET_Y_LPARAM(lp) / g_scale;
-        int id = ui::hit_test(ui::layout(g_model), x, y);
+        int id = ui::hit_test(ui::layout(), x, y);
         if (id != g_hover) {
             g_hover = id;
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -1045,12 +1432,10 @@ static LRESULT WINAPI ui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_LBUTTONUP: {
         float x = (float)GET_X_LPARAM(lp) / g_scale, y = (float)GET_Y_LPARAM(lp) / g_scale;
-        int id = ui::hit_test(ui::layout(g_model), x, y);
-        if (id == 1) { apply_block(); }
-        else if (id == 2) { apply_allow(); }
-        else if (id == 6) {
-            if (g_model.guard_installed) guard_remove(); else guard_install();
-        }
+        int id = ui::hit_test(ui::layout(), x, y);
+        if (id == 1) record_result(apply_block());
+        else if (id == 2) record_result(apply_allow());
+        else if (id == 6) record_result(g_model.guard_installed ? guard_remove() : guard_install());
         ui::read_model(g_model);
         g_sig = ui::signature(g_model);
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -1073,9 +1458,9 @@ static LRESULT WINAPI ui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_GETMINMAXINFO: {
         auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
         mmi->ptMinTrackSize.x = (LONG)(720 * g_scale);
-        mmi->ptMinTrackSize.y = (LONG)(556 * g_scale);
+        mmi->ptMinTrackSize.y = (LONG)(620 * g_scale);
         mmi->ptMaxTrackSize.x = (LONG)(720 * g_scale);
-        mmi->ptMaxTrackSize.y = (LONG)(556 * g_scale);
+        mmi->ptMaxTrackSize.y = (LONG)(620 * g_scale);
         return 0;
     }
     }
@@ -1105,7 +1490,7 @@ static int run_gui() {
     RegisterClassExW(&wc);
 
     g_scale = GetDpiForSystem() / 96.0f;
-    RECT rc = {0, 0, (LONG)(720 * g_scale), (LONG)(556 * g_scale)};
+    RECT rc = {0, 0, (LONG)(720 * g_scale), (LONG)(620 * g_scale)};
     AdjustWindowRectEx(&rc, WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_POPUP, FALSE, 0);
     HWND hwnd = CreateWindowExW(0, L"UpdateGateWindow", L"UpdateGate", WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_POPUP,
                                 CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
@@ -1113,7 +1498,7 @@ static int run_gui() {
     if (!hwnd) return 1;
 
     g_scale = GetDpiForWindow(hwnd) / 96.0f;
-    SetWindowPos(hwnd, nullptr, 0, 0, (int)(720 * g_scale), (int)(556 * g_scale), SWP_NOMOVE | SWP_NOZORDER);
+    SetWindowPos(hwnd, nullptr, 0, 0, (int)(720 * g_scale), (int)(620 * g_scale), SWP_NOMOVE | SWP_NOZORDER);
 
     BOOL dark = TRUE;
     DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
@@ -1174,8 +1559,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         out(status_report(true));
         return r.ok ? 0 : 1;
     }
-    if (arg == L"--install-guard") return guard_install() ? 0 : 1;
-    if (arg == L"--remove-guard") return guard_remove() ? 0 : 1;
+    if (arg == L"--install-guard") {
+        op_result r = guard_install();
+        for (const auto& n : r.notes) out(n + L"\r\n");
+        return r.ok ? 0 : 1;
+    }
+    if (arg == L"--remove-guard") {
+        op_result r = guard_remove();
+        for (const auto& n : r.notes) out(n + L"\r\n");
+        return r.ok ? 0 : 1;
+    }
     if (arg == L"--enforce") { enforce_quiet(true); return 0; }
     return run_gui();
 }

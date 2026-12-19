@@ -61,16 +61,6 @@ static bool write_file(const std::wstring& path, const std::string& bytes) {
     return ok;
 }
 
-static bool service_exists() {
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) return false;
-    SC_HANDLE svc = OpenServiceW(scm, k_service, SERVICE_QUERY_STATUS);
-    bool exists = svc != nullptr;
-    if (svc) CloseServiceHandle(svc);
-    CloseServiceHandle(scm);
-    return exists;
-}
-
 static bool service_running() {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) return false;
@@ -87,6 +77,44 @@ static bool service_running() {
 
 static bool installed() {
     return GetFileAttributesW(app_path().c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+static bool query_service_start(const wchar_t* name, DWORD& start_type) {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    SC_HANDLE svc = OpenServiceW(scm, name, SERVICE_QUERY_CONFIG);
+    bool ok = false;
+    if (svc) {
+        DWORD bytes = 0;
+        QueryServiceConfigW(svc, nullptr, 0, &bytes);
+        std::vector<BYTE> raw(bytes + sizeof(QUERY_SERVICE_CONFIGW));
+        auto* cfg = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(raw.data());
+        if (QueryServiceConfigW(svc, cfg, (DWORD)raw.size(), &bytes)) {
+            start_type = cfg->dwStartType;
+            ok = true;
+        }
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+    return ok;
+}
+
+static bool update_service_disabled(const wchar_t* name) {
+    DWORD start = 0;
+    return query_service_start(name, start) && start == SERVICE_DISABLED;
+}
+
+static bool updates_gated() {
+    return update_service_disabled(L"wuauserv") || update_service_disabled(L"UsoSvc") ||
+           update_service_disabled(L"WaaSMedicSvc");
+}
+
+static bool wait_service_running(int tries) {
+    for (int i = 0; i < tries; i++) {
+        if (service_running()) return true;
+        Sleep(200);
+    }
+    return false;
 }
 
 static bool create_shortcut() {
@@ -142,27 +170,39 @@ static bool install_service() {
         SERVICE_DESCRIPTIONW desc = {L"Keeps the Windows Update gate closed while UpdateGate is set to block."};
         ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc);
         ok = StartServiceW(svc, 0, nullptr) != FALSE;
+        if (!ok) setup_log(L"start service failed");
         CloseServiceHandle(svc);
     } else if (GetLastError() == ERROR_SERVICE_EXISTS) {
         setup_log(L"service exists");
         SC_HANDLE existing = OpenServiceW(scm, k_service, SERVICE_ALL_ACCESS);
         if (existing) {
-            ChangeServiceConfigW(existing, SERVICE_NO_CHANGE, SERVICE_AUTO_START, SERVICE_NO_CHANGE, bin.c_str(),
-                                  nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
-            ok = StartServiceW(existing, 0, nullptr) != FALSE || true;
+            bool configured = ChangeServiceConfigW(existing, SERVICE_NO_CHANGE, SERVICE_AUTO_START,
+                                                   SERVICE_NO_CHANGE, bin.c_str(), nullptr, nullptr,
+                                                   nullptr, nullptr, nullptr, nullptr) != FALSE;
+            if (!configured) setup_log(L"reconfigure service failed");
+            if (StartServiceW(existing, 0, nullptr) != FALSE) ok = configured;
+            else if (GetLastError() == ERROR_SERVICE_ALREADY_RUNNING) ok = configured;
+            else setup_log(L"start existing service failed");
             CloseServiceHandle(existing);
+        } else {
+            setup_log(L"open existing service failed");
         }
     } else {
         setup_log(L"create service failed");
     }
     CloseServiceHandle(scm);
+    if (ok && !wait_service_running(10)) {
+        setup_log(L"service is not running after start");
+        ok = false;
+    }
     return ok;
 }
 
-static void remove_service() {
+static bool remove_service() {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
-    if (!scm) return;
+    if (!scm) { setup_log(L"remove service: open scm failed"); return false; }
     SC_HANDLE svc = OpenServiceW(scm, k_service, SERVICE_ALL_ACCESS);
+    bool ok = true;
     if (svc) {
         SERVICE_STATUS st = {};
         ControlService(svc, SERVICE_CONTROL_STOP, &st);
@@ -170,62 +210,84 @@ static void remove_service() {
             if (QueryServiceStatus(svc, &st) && st.dwCurrentState == SERVICE_STOPPED) break;
             Sleep(200);
         }
-        DeleteService(svc);
+        ok = DeleteService(svc) != FALSE || GetLastError() == ERROR_SERVICE_MARKED_FOR_DELETE;
+        if (!ok) setup_log(L"delete service failed");
         CloseServiceHandle(svc);
+    } else if (GetLastError() != ERROR_SERVICE_DOES_NOT_EXIST) {
+        setup_log(L"remove service: open service failed");
+        ok = false;
     }
     CloseServiceHandle(scm);
+    return ok;
 }
 
-static void write_uninstall_entry() {
+static bool write_uninstall_entry() {
     HKEY key = nullptr;
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, k_uninstall_key, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
-        return;
+        return false;
     std::wstring uninstaller = g_install_dir + L"\\Uninstall.exe";
     std::wstring icon = app_path() + L",0";
     auto set = [&](const wchar_t* name, const std::wstring& value, DWORD type = REG_SZ) {
-        RegSetValueExW(key, name, 0, type, reinterpret_cast<const BYTE*>(value.c_str()),
-                       (DWORD)((value.size() + 1) * sizeof(wchar_t)));
+        return RegSetValueExW(key, name, 0, type, reinterpret_cast<const BYTE*>(value.c_str()),
+                              (DWORD)((value.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
     };
-    set(L"DisplayName", L"UpdateGate");
-    set(L"Publisher", L"UpdateGate");
-    set(L"DisplayVersion", L"1.0.0");
-    set(L"DisplayIcon", icon);
-    set(L"InstallLocation", g_install_dir);
-    set(L"UninstallString", L"\"" + uninstaller + L"\" --uninstall");
-    set(L"QuietUninstallString", L"\"" + uninstaller + L"\" --uninstall");
-    set(L"NoModify", L"1", REG_DWORD);
-    set(L"NoRepair", L"1", REG_DWORD);
+    bool ok = set(L"DisplayName", L"UpdateGate");
+    ok = set(L"Publisher", L"UpdateGate") && ok;
+    ok = set(L"DisplayVersion", L"1.0.0") && ok;
+    ok = set(L"DisplayIcon", icon) && ok;
+    ok = set(L"InstallLocation", g_install_dir) && ok;
+    ok = set(L"UninstallString", L"\"" + uninstaller + L"\" --uninstall") && ok;
+    ok = set(L"QuietUninstallString", L"\"" + uninstaller + L"\" --uninstall") && ok;
+    ok = set(L"NoModify", L"1", REG_DWORD) && ok;
+    ok = set(L"NoRepair", L"1", REG_DWORD) && ok;
     RegCloseKey(key);
+    if (!ok) setup_log(L"write uninstall entry failed");
+    return ok;
 }
 
 static void remove_uninstall_entry() {
     RegDeleteKeyW(HKEY_LOCAL_MACHINE, k_uninstall_key);
 }
 
-static bool restore_updates() {
-    std::string state;
-    HANDLE h = CreateFileW(L"C:\\ProgramData\\UpdateGate\\state.ini", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h != INVALID_HANDLE_VALUE) {
-        char buf[256] = {};
-        DWORD got = 0;
-        ReadFile(h, buf, sizeof(buf) - 1, &got, nullptr);
-        CloseHandle(h);
-        state.assign(buf, got);
+static bool state_file_present(const wchar_t* leaf) {
+    std::wstring path = std::wstring(L"C:\\ProgramData\\UpdateGate\\") + leaf;
+    return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+static bool restore_updates(std::wstring& log) {
+    if (!state_file_present(L"state.ini") && !state_file_present(L"snapshot.ini") &&
+        !state_file_present(L"snapshot.bak") && !updates_gated()) {
+        return true;
     }
-    if (state.find("blocked") == std::string::npos) return true;
     std::wstring cmd = L"\"" + app_path() + L"\" --allow";
     STARTUPINFOW si = {sizeof(si)};
     PROCESS_INFORMATION pi = {};
     std::wstring copy = cmd;
-    BOOL ok = CreateProcessW(nullptr, copy.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-                             nullptr, L"C:\\Program Files\\UpdateGate", &si, &pi);
-    if (ok) {
-        WaitForSingleObject(pi.hProcess, 60000);
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
+    BOOL started = CreateProcessW(nullptr, copy.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                                  nullptr, g_install_dir.c_str(), &si, &pi);
+    if (!started) {
+        setup_log(L"restore: create process failed");
+        log += L"اجرای مسیر آزادسازی آپدیت‌ها ناموفق بود.\r\n";
+        return false;
     }
-    return ok == TRUE;
+    DWORD wait = WaitForSingleObject(pi.hProcess, 120000);
+    DWORD code = 1;
+    if (wait == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
+    else TerminateProcess(pi.hProcess, 1);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    if (wait != WAIT_OBJECT_0 || code != 0) {
+        setup_log(L"restore: --allow reported failure");
+        log += L"آزادسازی آپدیت‌ها ناموفق بود؛ فایل‌ها حذف نشدند تا بتوانید خطا را بررسی کنید.\r\n";
+        return false;
+    }
+    DWORD start = 0;
+    if (!query_service_start(L"wuauserv", start) || start == SERVICE_DISABLED) {
+        setup_log(L"restore: wuauserv is still disabled");
+        log += L"سرویس Windows Update هنوز غیرفعال است؛ برای جلوگیری از قفل‌شدن دائمی، فایل‌ها حذف نشدند.\r\n";
+        return false;
+    }
+    return true;
 }
 
 static void kill_running_app() {
@@ -282,18 +344,30 @@ static bool do_install_steps(bool want_service, bool want_shortcut,
         }
     }
     if (!self.empty()) write_file(g_install_dir + L"\\Uninstall.exe", self);
+    bool ok = true;
     if (want_service) {
         report(70, L"ثبت سرویس نگهبان");
-        if (!install_service()) log += L"ثبت سرویس نگهبان ناموفق بود.\r\n";
+        if (!install_service()) {
+            setup_log(L"install: service step failed");
+            log += L"ثبت سرویس نگهبان ناموفق بود.\r\n";
+            ok = false;
+        }
     }
     if (want_shortcut) {
         report(84, L"ساخت شورتکات منوی استارت");
-        if (!create_shortcut()) log += L"ساخت شورتکات منوی استارت ناموفق بود.\r\n";
+        if (!create_shortcut()) {
+            setup_log(L"install: shortcut step failed");
+            log += L"ساخت شورتکات منوی استارت ناموفق بود.\r\n";
+            ok = false;
+        }
     }
     report(94, L"ثبت در «برنامه‌ها و ویژگی‌ها»");
-    write_uninstall_entry();
+    if (!write_uninstall_entry()) {
+        log += L"ثبت برنامه در فهرست «برنامه‌ها و ویژگی‌ها» ناموفق بود.\r\n";
+        ok = false;
+    }
     report(100, L"پایان");
-    return true;
+    return ok;
 }
 
 static bool do_install(std::wstring& log) {
@@ -301,10 +375,16 @@ static bool do_install(std::wstring& log) {
 }
 
 static bool do_uninstall(std::wstring& log) {
-    restore_updates();
+    if (!restore_updates(log)) {
+        setup_log(L"uninstall: aborted before removing files");
+        return false;
+    }
     kill_running_app();
     Sleep(200);
-    remove_service();
+    if (!remove_service()) {
+        log += L"سرویس نگهبان پاک نشد؛ فایل‌ها حذف نشدند تا بتوانید دوباره تلاش کنید.\r\n";
+        return false;
+    }
     remove_shortcut();
     remove_uninstall_entry();
     std::wstring uninstaller = g_install_dir + L"\\Uninstall.exe";
@@ -312,7 +392,7 @@ static bool do_uninstall(std::wstring& log) {
     DeleteFileW((g_install_dir + L"\\app.ico").c_str());
     DeleteFileW((g_install_dir + L"\\README.txt").c_str());
     std::wstring cleanup = L"cmd.exe /c ping -n 3 127.0.0.1 >nul & del /f /q \"" + uninstaller +
-                           L"\" & rmdir \"" + g_install_dir + L"\"";
+                           L"\" & rmdir \"" + g_install_dir + L"\" & rmdir /s /q \"C:\\ProgramData\\UpdateGate\"";
     STARTUPINFOW si = {sizeof(si)};
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
@@ -322,6 +402,7 @@ static bool do_uninstall(std::wstring& log) {
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
     }
+    setup_log(L"uninstall: complete");
     log += L"UpdateGate حذف شد و آپدیت‌ها آزاد شدند.\r\n";
     return true;
 }
@@ -389,9 +470,9 @@ static void label(Graphics& g, const std::wstring& text, const RectF& r, float s
 }
 
 static RectF card_rect(float w) { return R(24, 78, w - 48, 272); }
-static float inner_x(float w) { return 24 + 22; }
+static float inner_x() { return 24 + 22; }
 static float inner_w(float w) { return (w - 48) - 44; }
-static RectF chk_rect(float w, int i) { return R(24 + (w - 48) - 44, 172 + i * 46, 22, 22); }
+static RectF chk_rect(float w, int i) { return R(24 + (w - 48) - 44, 172.0f + (float)i * 46.0f, 22, 22); }
 
 static void draw_checkbox(Graphics& g, const RectF& r, bool on) {
     fill_round(g, r, 6 * g_scale, on ? k_green : k_card_alt, on ? Color(0, 0, 0, 0) : k_border);
@@ -433,7 +514,7 @@ static void paint(HWND hwnd, HDC dc) {
     RectF card = card_rect(w);
     fill_round(g, card, 12 * g_scale, k_card, k_border);
 
-    float x = inner_x(w), cw = inner_w(w);
+    float x = inner_x(), cw = inner_w(w);
     if (g_page == PAGE_WELCOME) {
         if (installed()) {
             label(g, L"UpdateGate از قبل نصب شده است", R(x, 100, cw, 34), 19, k_text, true, true, StringAlignmentFar);
@@ -483,22 +564,32 @@ static void paint(HWND hwnd, HDC dc) {
         if (g_removing) {
             label(g, g_ok ? L"حذف کامل شد" : L"حذف کامل نشد", R(x, 104, cw, 34), 20,
                   g_ok ? k_green : k_red, true, true, StringAlignmentFar);
-            label(g, L"آپدیت‌های ویندوز آزاد شدند و سرویس نگهبان پاک شد.", R(x, 146, cw, 24), 12.5f, k_sub, false,
-                  true, StringAlignmentFar);
+            if (g_ok) {
+                label(g, L"آپدیت‌های ویندوز آزاد شدند و سرویس نگهبان پاک شد.", R(x, 146, cw, 44), 12.5f, k_sub,
+                      false, true, StringAlignmentFar);
+            } else {
+                label(g, L"آپدیت‌ها آزاد نشدند؛ فایل‌ها حذف نشدند تا بتوانید خطا را برطرف و دوباره تلاش کنید.",
+                      R(x, 146, cw, 44), 12.5f, k_sub, false, true, StringAlignmentFar);
+            }
         } else {
             label(g, g_ok ? L"نصب کامل شد" : L"نصب کامل نشد", R(x, 104, cw, 34), 20,
                   g_ok ? k_green : k_red, true, true, StringAlignmentFar);
-            label(g, L"UpdateGate نصب شد و از منوی استارت هم اجرا می‌شود.", R(x, 146, cw, 24), 12.5f, k_sub, false,
-                  true, StringAlignmentFar);
-            label(g, g_install_dir, R(x, 174, cw, 20), 11.5f, k_dim, false, false, StringAlignmentFar);
-            if (opt_service)
-                label(g, L"سرویس نگهبان فعال است و قفل را نگه می‌دارد.", R(x, 200, cw, 20), 11.5f, k_dim, false, true,
-                      StringAlignmentFar);
+            if (g_ok) {
+                label(g, L"UpdateGate نصب شد و از منوی استارت هم اجرا می‌شود.", R(x, 146, cw, 44), 12.5f, k_sub,
+                      false, true, StringAlignmentFar);
+                label(g, g_install_dir, R(x, 174, cw, 20), 11.5f, k_dim, false, false, StringAlignmentFar);
+                if (opt_service)
+                    label(g, L"سرویس نگهبان فعال است و قفل را نگه می‌دارد.", R(x, 200, cw, 20), 11.5f, k_dim,
+                          false, true, StringAlignmentFar);
+            } else {
+                label(g, L"برخی مراحل نصب ناموفق بود. جزئیات زیر را ببینید و دوباره تلاش کنید.",
+                      R(x, 146, cw, 44), 12.5f, k_sub, false, true, StringAlignmentFar);
+            }
         }
         if (!g_ok && !g_note.empty()) {
             std::wstring note = g_note;
             while (!note.empty() && (note.back() == L'\r' || note.back() == L'\n')) note.pop_back();
-            label(g, note, R(x, 246, cw, 60), 11, k_dim, false, true, StringAlignmentFar);
+            label(g, note, R(x, 226, cw, 76), 11, k_red, false, true, StringAlignmentFar);
         }
     }
 
@@ -600,12 +691,12 @@ static int hit_test(float w, float x, float y) {
     }
     if (g_page == PAGE_PATH) {
         float cw = inner_w(w);
-        if (in(R(inner_x(w) + cw - 150 - 10, 196 + 9, 150, 36))) return ID_BROWSE;
+        if (in(R(inner_x() + cw - 150 - 10, 196 + 9, 150, 36))) return ID_BROWSE;
     }
     if (g_page == PAGE_OPTIONS) {
         for (int i = 0; i < 3; i++) {
             RectF c = chk_rect(w, i);
-            RectF row = R(inner_x(w), c.Y - S(6), inner_w(w), S(34));
+            RectF row = R(inner_x(), c.Y - S(6), inner_w(w), S(34));
             if (in(row)) return ID_CHK_SHORTCUT + i;
         }
     }
@@ -730,9 +821,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (arg == L"--install" || arg == L"--uninstall") {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         std::wstring log;
-        if (arg == L"--install") do_install(log); else do_uninstall(log);
+        bool ok = arg == L"--install" ? do_install(log) : do_uninstall(log);
         CoUninitialize();
-        return 0;
+        return ok ? 0 : 1;
     }
     if (arg == L"--status") return installed() ? 0 : 1;
     return run_gui();

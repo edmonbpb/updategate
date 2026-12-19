@@ -863,7 +863,7 @@ static void paint(HWND hwnd, HDC dc) {
             draw_button(g, R(x + cw - 150 - 10, 196 + 9, 150, 36), L"تغییر…", k_card, k_text, true);
     } else if (busy_cancel_possible()) {
         draw_button(g, R(24, by, bw, bh), L"انصراف", k_card, k_text, true);
-    } else if (!g_job.removing) {
+    } else if (!g_job.removing && !g_cancel_requested.load()) {
         label(g, L"این مرحله قابل لغو نیست", R(24, 392, 300, 24), 11.5f, k_dim, false, true, StringAlignmentNear);
     }
 }

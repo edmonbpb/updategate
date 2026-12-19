@@ -113,13 +113,33 @@ The state-changing commands need an elevated prompt. `--status` works unelevated
 the tasks the current user may read, so treat a low count as incomplete rather than as proof that
 nothing is disabled. Counts are unique task names, not `schtasks` rows.
 
-`--block` and `--allow` return `0` when the change was applied and verified, `1` when something was
-refused (the notes name it), `3` when the guard service was asked to restore and did not answer
-within 30 seconds, `4` when the guard refused the request (it was malformed or older than five
-minutes), and `6` when `--block` refused because Windows is servicing or waiting to finish an update
-(see *Blocking waits for an update that is in progress*). With the guard installed the command exits
-on the guard's verdict instead of on its own attempt, so a `0` means the protected items were
-changed too.
+With the guard service installed, `--block` and `--allow` run as SYSTEM inside the guard, and the
+command waits for its verdict. That transition is slow by nature - one protected `schtasks` change
+can take tens of seconds, and the slowest cycle measured on the reference machine took 273 seconds
+for a 23-task block - so the wait is **600 seconds** by default and `--wait=<seconds>` (10 to 3600)
+changes it for a machine that is slower still. The wait is not silent: the guard publishes
+`restore.progress` in `C:\ProgramData\UpdateGate` (same administrator-only folder as the request,
+one writer) after every step, and the command prints a line per step with the step count and how
+long ago the guard last moved. `--status` shows the same line while a transition is running.
+
+`--block --wait=900` and `--allow --wait=60` both work; the option goes after the operation.
+
+`--block` and `--allow` return:
+
+| Code | Meaning |
+| --- | --- |
+| `0` | the guard's verdict says `ok`, or (without the guard installed) the administrator-level change was applied and verified |
+| `1` | something was refused; the notes name it |
+| `2` | the command line could not be understood (an unknown option or a bad `--wait` value); nothing was asked of the guard |
+| `3` | no verdict within the wait budget: the change is **pending, not failed**. The guard keeps working in the background, so run `--status` in a minute instead of retrying, and pass `--wait=<seconds>` next time to wait longer |
+| `4` | the request was refused or had expired (malformed, older than five minutes, or not administrator-only) |
+| `6` | `--block` refused because Windows is servicing or waiting to finish an update; nothing was changed, use `--block --force` to block anyway |
+
+A `0` is never printed before the verdict arrives. With the guard installed the exit code is the
+guard's verdict, so `0` means the protected items were changed too.
+
+The window keeps a 30-second wait because it cannot repaint while it waits; it says the transition
+is pending and the guard carries on.
 
 The installer accepts `--install` and `--uninstall` for silent, windowless operation.
 
@@ -178,6 +198,10 @@ GitHub release.
 * `restore.req` and `restore.ack` carry a restore request and its verdict between the elevated app
   and the SYSTEM guard. A request is single use, expires after five minutes, and is ignored unless
   it sits in the locked state folder and the file itself is administrator-only.
+* `restore.progress` is written by the guard while it works on a request: one entry per step, with
+  the operation, the step count and the last line it recorded. The command line reads it to show
+  that a long transition is alive and deletes nothing; it is removed when the verdict is published.
+  It never decides an exit code - only `restore.ack` does.
 * `guard.log` is a small human-readable event log. Every corrective change is one compact line,
   `intervention kind=re-disable target=service:wuauserv count=3`, and the newest line is shown by
   `--status` and in the window. The count covers the current log and one rotated file.
@@ -236,11 +260,12 @@ The guard runs the same executable with `--svc`, registered as:
   Medic service to an administrator token. With the guard installed, `--allow` hands the restore to
   it and waits for the verdict; without it, the command restores what an administrator can, names
   the refused tasks and exits 1 instead of claiming a complete restore.
-* **A restore request waits at most 30 seconds.** If the guard service is stopped and will not
-  start, or does not answer in time, `--block`/`--allow` exit 3 and the request is left in
-  `C:\ProgramData\UpdateGate\restore.req` for the guard to pick up when it can; it expires after
-  five minutes. Run `--status` before retrying.
-* **Intervention counters cover the retained log.** `guard.log` rotates at 1 MiB (one `.1` copy
+* **A slow restore is shown as in progress, not as a failure.** `--block`/`--allow` wait up to 600
+  seconds for the guard's verdict (`--wait=<seconds>` changes that) and print one line per step from
+  `C:\ProgramData\UpdateGate\restore.progress`. If the budget runs out, the command exits `3`, which
+  means *pending, not failed*: the guard keeps working and the request stays queued until it expires
+  after five minutes. Run `--status` in a minute; it shows the running transition or the verdict.
+  The window only waits 30 seconds, because it cannot repaint while it waits.
   kept), and an intervention count reads both files. A count resets only when both files have been
   replaced.
 * **A partial block is reported as partial.** When a service or task refuses the change, the app
@@ -260,7 +285,7 @@ The guard runs the same executable with `--svc`, registered as:
 | `updategate.cpp` | The app: service and task control, snapshot/restore, guard loop, CLI, GDI+ UI, tray. |
 | `setup.cpp` | The installer wizard: install/uninstall, service registration, shortcut, ARP entry. |
 | `aclcheck.h` | Install-path and state-folder ACL policy, and the task/service name allowlists. |
-| `restore_handshake.h` | The restore request/verdict file format, its validation, and the caller's wait loop. |
+| `restore_handshake.h` | The restore request/verdict/progress file formats, their validation, the wait budget and the caller's wait loop. |
 | `servicecfg.h` | Recovery actions and launch-protection queries, shared by the app and the installer. |
 | `resource.rc` / `setup.rc` | Icons, manifest, `VERSIONINFO` resources and the installer payload (app, icon, README). |
 | `version.h` | The single version source for the resources, the installer and the ARP entry. |

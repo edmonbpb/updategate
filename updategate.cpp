@@ -79,10 +79,19 @@ static bool g_harness_policy_ok = true;
 // and a guard that ignores it still finds the request within k_idle_poll_ms.
 #define UG_SVC_CONTROL_RESTORE 128
 
-// How long --allow / --block wait for the guard's verdict, and how long they wait
-// for an installed guard to reach SERVICE_RUNNING.
-static const DWORD k_handshake_timeout_ms = 30000;
+// How long an installed guard is given to reach SERVICE_RUNNING, and how often the
+// caller prints the guard's progress. The verdict budget itself lives in
+// restore_handshake.h (UG_WAIT_DEFAULT_S): a SYSTEM transition of the protected
+// tasks takes minutes, not seconds.
 static const DWORD k_guard_start_wait_ms = 8000;
+static const DWORD k_progress_print_ms = 5000;
+// The window cannot repaint while it waits for a verdict, so it keeps the short
+// wait it always had; the command line waits the full budget and shows progress.
+static const long long k_window_wait_s = 30;
+// A command line this process cannot understand is not a request at all: it gets
+// its own code, so it can never be mistaken for a verdict (0/1), a pending
+// transition (3) or a refusal by the guard (4).
+static const int k_exit_usage = 2;
 
 // ---------------------------------------------------------------- utilities
 
@@ -124,6 +133,105 @@ static std::wstring read_text(const std::wstring& path) {
 static bool write_text(const std::wstring& path, const std::wstring& text) {
     // Temp file + atomic replace so readers never observe a truncated state file.
     return ug_write_file_text(path, text);
+}
+
+// ---------------------------------------------------------------- transition progress
+//
+// A transition of the protected tasks takes minutes, and the caller waits for a
+// verdict the whole time, so silence is indistinguishable from a hang. While the
+// guard works through a request it publishes restore.progress in the same
+// administrator-only folder as the request: the guard is the only writer, the
+// caller only reads it to print "still working" lines, and it never decides an
+// exit code. Every line the operation records becomes one progress step, so the
+// caller sees the actual work (a task disabled, a service stopped) instead of a
+// budget silently expiring.
+static ug_restore_progress g_progress;
+
+static void progress_publish() {
+    g_progress.updated = ug_now_seconds();
+    // Progress is a courtesy: losing it must never stop the restore.
+    ug_write_progress(g_data_dir, g_progress);
+}
+
+static void progress_begin(const std::wstring& id, bool allow) {
+    g_progress = ug_restore_progress();
+    g_progress.id = id;
+    g_progress.allow = allow;
+    g_progress.phase = L"accepted";
+    g_progress.started = ug_now_seconds();
+    g_progress.updated = g_progress.started;
+    ug_write_progress(g_data_dir, g_progress);
+}
+
+static void progress_step(const std::wstring& detail) {
+    if (g_progress.id.empty()) return;
+    g_progress.phase = L"applying";
+    g_progress.steps++;
+    g_progress.detail = detail;
+    progress_publish();
+}
+
+static void progress_phase(const std::wstring& phase) {
+    if (g_progress.id.empty()) return;
+    g_progress.phase = phase;
+    progress_publish();
+}
+
+static void progress_end() {
+    if (g_progress.id.empty()) return;
+    ug_remove_progress(g_data_dir);
+    g_progress = ug_restore_progress();
+}
+
+// "45s", "4m 33s": the waiting user reads seconds, not a raw count.
+static std::wstring elapsed_text(long long seconds) {
+    if (seconds < 0) seconds = 0;
+    if (seconds < 60) return std::to_wstring(seconds) + L"s";
+    return std::to_wstring(seconds / 60) + L"m " + std::to_wstring(seconds % 60) + L"s";
+}
+
+// --wait=<seconds>: whole seconds only, bounded so a typo cannot park a prompt for
+// a day. Returns false for anything else, and the caller says what it accepts.
+static bool parse_wait_seconds(const std::wstring& text, long long& out) {
+    long long value = 0;
+    if (!ug_parse_seconds(text, value)) return false;
+    if (value < UG_WAIT_MIN_S || value > UG_WAIT_MAX_S) return false;
+    out = value;
+    return true;
+}
+
+// The --allow / --block command line, parsed outside wWinMain so the harness runs
+// the same code the process does. A bad option is a request the command cannot
+// form: it returns ok=false with the sentence to print, and the caller exits 4.
+struct gate_args {
+    bool allow = true;
+    bool force = false;  // --block --force: block while Windows is servicing an update
+    long long wait_s = UG_WAIT_DEFAULT_S;
+    bool ok = true;
+    std::wstring error;
+};
+
+static gate_args parse_gate_args(const std::vector<std::wstring>& args) {
+    gate_args parsed;
+    parsed.allow = args.empty() || args[0] == L"--allow";
+    for (size_t i = 1; i < args.size(); ++i) {
+        long long requested = 0;
+        if (args[i].compare(0, 7, L"--wait=") == 0 && parse_wait_seconds(args[i].substr(7), requested)) {
+            parsed.wait_s = requested;
+            continue;
+        }
+        if (args[i] == L"--force") {
+            parsed.force = true;
+            continue;
+        }
+        parsed.ok = false;
+        parsed.error = args[i].compare(0, 7, L"--wait=") == 0
+                           ? L"--wait expects whole seconds from " + std::to_wstring(UG_WAIT_MIN_S) + L" to " +
+                                 std::to_wstring(UG_WAIT_MAX_S) + L", for example --wait=900"
+                           : L"unknown argument: " + args[i];
+        return parsed;
+    }
+    return parsed;
 }
 
 static const DWORD k_log_max_bytes = 1024 * 1024;
@@ -1029,15 +1137,24 @@ static snapshot take_snapshot() {
 
 struct op_result {
     bool ok = true;
+    // The guard is still working: the wait ended without a verdict. This is not a
+    // failure, so the window can say "pending" instead of painting the result red.
+    bool pending = false;
     std::wstring summary;
     std::vector<std::wstring> notes;
     std::vector<std::wstring> failures;
     std::vector<std::wstring> exceptions;
-    void note(const std::wstring& text) { notes.push_back(text); }
+    // Every recorded line is also one progress step while the guard is running a
+    // request, so the caller can watch the transition move instead of guessing.
+    void note(const std::wstring& text) {
+        notes.push_back(text);
+        progress_step(text);
+    }
     void fail(const std::wstring& text) {
         ok = false;
         notes.push_back(text);
         failures.push_back(text);
+        progress_step(text);
     }
     // A documented limitation: it goes into the notes but does not fail the
     // operation, so the caller can tell "restored" from "restored as far as this
@@ -1045,6 +1162,7 @@ struct op_result {
     void except(const std::wstring& text) {
         notes.push_back(text);
         exceptions.push_back(text);
+        progress_step(text);
     }
 };
 
@@ -1647,6 +1765,41 @@ static void enforce_quiet(bool full) {
     write_status_file();
 }
 
+static const long long k_transition_recent_s = 600;
+
+// What --status can say about a transition that is still running or was left
+// behind. This is the payoff of the exit-3 message: the caller is told to run
+// --status, so --status has to show the transition it was told about.
+static std::wstring transition_status_text() {
+    const long long now = ug_now_seconds();
+    ug_restore_progress progress;
+    std::wstring why;
+    if (ug_read_progress(g_data_dir, progress, why)) {
+        long long age = now - progress.updated;
+        if (age < 0) age = 0;
+        const std::wstring op = progress.allow ? L"allow" : L"block";
+        if (age <= k_transition_recent_s) {
+            std::wstring line = L"transition: " + op + L" in progress, " + elapsed_text(now - progress.started) +
+                                L" elapsed, " + std::to_wstring(progress.steps) + L" steps";
+            if (progress.phase == L"finishing") line += L", writing the verdict";
+            line += L", last step " + elapsed_text(age) + L" ago";
+            if (!progress.detail.empty()) line += L": " + progress.detail;
+            return line + L"\r\n";
+        }
+        ug_restore_ack ack;
+        std::wstring ack_why;
+        if (ug_read_ack(g_data_dir, ack, ack_why) && ack.id == progress.id) {
+            return L"transition: none (the last " + op + L" finished with status " + ack.status + L")\r\n";
+        }
+        return L"transition: the last " + op + L" left no verdict " + elapsed_text(age) +
+               L" ago; the guard may have stopped while working\r\n";
+    }
+    if (GetFileAttributesW(data_path(UG_REQUEST_FILE).c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return L"transition: a request is queued for the guard service\r\n";
+    }
+    return L"";
+}
+
 static std::wstring status_report(bool compact, bool persian = false) {
     std::wstring out;
     assessment a = assess_state(hx_enumerate_tasks());
@@ -1687,6 +1840,7 @@ static std::wstring status_report(bool compact, bool persian = false) {
     out += L"tasks: " + std::to_wstring(a.tasks_total - a.tasks_enabled) + L"/" +
            std::to_wstring(a.tasks_total) + L" disabled\r\n";
     if (!compact) {
+        out += transition_status_text();
         // The counters the window shows come from status.ini; print what that file
         // says (and how old it is) whenever it disagrees with this measurement.
         const published_counters published = read_published_counters();
@@ -1725,7 +1879,15 @@ static std::wstring status_report(bool compact, bool persian = false) {
 // True when the guard is installed and running, starting it when asked. The guard
 // is the only component that can change the SYSTEM-protected tasks, so both the
 // CLI and the window go through it whenever it is there.
+#ifdef UPDATEGATE_HARNESS
+// Harness build only: never opens the live service manager.
+static bool (*g_harness_guard_ready)(bool start) = nullptr;
+#endif
+
 static bool guard_service_ready(bool start) {
+#ifdef UPDATEGATE_HARNESS
+    if (g_harness_guard_ready) return g_harness_guard_ready(start);
+#endif
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) return false;
     SC_HANDLE svc = OpenServiceW(scm, GUARD_SERVICE, SERVICE_QUERY_STATUS | SERVICE_START);
@@ -1816,11 +1978,94 @@ static bool write_pending_request(const ug_restore_request& req, std::wstring& w
     return true;
 }
 
+#ifdef UPDATEGATE_HARNESS
+// Harness build only: collects the progress lines instead of writing to stdout.
+static void (*g_harness_progress_out)(const std::wstring&) = nullptr;
+#endif
+
+static void out(const std::wstring& text);
+
+// Progress goes to stdout with the rest of the CLI output; the harness captures it
+// through the same function, so no test output is redirected around the product.
+static void progress_out(const std::wstring& line) {
+#ifdef UPDATEGATE_HARNESS
+    if (g_harness_progress_out) {
+        g_harness_progress_out(line);
+        return;
+    }
+#endif
+    out(line);
+}
+
+// One line per visible step: the elapsed wait, how many steps the guard has
+// recorded, how long ago it last moved (a single protected schtasks change can take
+// tens of seconds), and what it did.
+static std::wstring progress_line(const ug_restore_progress& p, long long elapsed_s) {
+    long long age = ug_now_seconds() - p.updated;
+    if (age < 0) age = 0;
+    std::wstring line = L"[+" + elapsed_text(elapsed_s) + L"] guard: ";
+    line += p.allow ? L"allow" : L"block";
+    line += L", " + std::to_wstring(p.steps) + (p.steps == 1 ? L" step" : L" steps");
+    if (p.phase == L"finishing") line += L", writing the verdict";
+    line += L", last step " + elapsed_text(age) + L" ago";
+    if (!p.detail.empty()) line += L": " + p.detail;
+    return line + L"\r\n";
+}
+
+static void report_progress(const ug_restore_progress& p, long long elapsed_s, void* ctx) {
+    (void)ctx;
+    progress_out(progress_line(p, elapsed_s));
+}
+
+// Why the wait ended without a verdict, in terms a person can act on. The request
+// may still be queued, may have expired, or may already be in the guard's hands;
+// the three read differently and none of them is a failure. One short line each, so
+// the window's result card can show the first four and the CLI can print them all.
+static std::vector<std::wstring> pending_lines(const ug_restore_request& req, long long wait_s,
+                                               const ug_restore_progress* last) {
+    const long long now = ug_now_seconds();
+    const std::wstring op = req.allow ? L"allow" : L"block";
+    std::vector<std::wstring> lines;
+    lines.push_back(L"the guard is still applying the " + op + L" after " + elapsed_text(wait_s) +
+                    L": no verdict yet - pending, not failed");
+    std::wstring request_text;
+    std::wstring why;
+    ug_restore_request on_disk;
+    if (ug_read_request_text(g_data_dir, request_text, why) && !request_text.empty()) {
+        if (ug_parse_request(request_text, on_disk, why) && on_disk.id == req.id) {
+            if (now > on_disk.expires) {
+                lines.push_back(L"the request expired before the guard started it; re-run the command");
+            } else {
+                lines.push_back(L"the request is still queued for the guard (expires in " +
+                                elapsed_text(on_disk.expires - now) + L")");
+            }
+        } else {
+            lines.push_back(L"another request is on disk now; this command's request is no longer queued");
+        }
+    } else {
+        lines.push_back(L"the request is no longer on disk: the guard has taken it");
+    }
+    lines.push_back(L"the guard keeps working in the background; run --status in a minute to see the result");
+    lines.push_back(L"pass --wait=<seconds> (" + std::to_wstring(UG_WAIT_MIN_S) + L".." +
+                    std::to_wstring(UG_WAIT_MAX_S) + L") to wait longer next time");
+    if (last && !last->id.empty()) {
+        std::wstring trace = L"last progress " + elapsed_text(now - last->updated) + L" ago: " +
+                             std::to_wstring(last->steps) + L" steps";
+        if (!last->detail.empty()) trace += L" - " + last->detail;
+        lines.push_back(trace);
+    }
+    return lines;
+}
+
 // One gate operation for the CLI and both window buttons. With the guard installed
 // and reachable the work runs there, as SYSTEM, and this call returns the guard's
 // verdict; otherwise the operation runs in this process and says what an
 // administrator token cannot change. Returns the process exit code.
-static int gate_op(bool allow, bool force, op_result& r) {
+//
+// wait_s is the whole budget for the verdict. A transition of the protected tasks
+// takes minutes, so the caller waits while the guard publishes progress and exits 3
+// only when the budget is spent with no verdict - never on the first quiet second.
+static int gate_op(bool allow, bool force, op_result& r, long long wait_s) {
     r = op_result();
     // The app checks before it asks anyone, so a refused block is reported at once
     // with exit code 6 instead of travelling to the guard and back. The guard checks
@@ -1842,8 +2087,14 @@ static int gate_op(bool allow, bool force, op_result& r) {
         std::wstring why;
         if (write_pending_request(req, why)) {
             nudge_guard();
+            progress_out(L"[+0s] guard: " + std::wstring(allow ? L"allow" : L"block") +
+                         L" request written; waiting up to " + elapsed_text(wait_s) +
+                         L" for the verdict (--wait=<seconds> changes that)\r\n");
             ug_restore_ack ack;
-            if (ug_wait_for_ack(g_data_dir, req, k_handshake_timeout_ms, 250, ack, why)) {
+            ug_restore_progress last;
+            const DWORD budget_ms = static_cast<DWORD>(wait_s > 0 ? wait_s * 1000 : 1000);
+            if (ug_wait_for_ack_ex(g_data_dir, req, budget_ms, 250, k_progress_print_ms, report_progress,
+                                   nullptr, ack, why, &last)) {
                 r.ok = ack.status == L"ok";
                 r.summary = L"mode: " + ack.mode;
                 r.note(r.summary);
@@ -1857,7 +2108,12 @@ static int gate_op(bool allow, bool force, op_result& r) {
             }
             // The request is left in place: the guard may still be working on it, and
             // removing it would turn a slow restore into a half-done one.
-            r.fail(L"the guard service did not publish a verdict within 30 s; run --status before retrying");
+            const std::vector<std::wstring> pending = pending_lines(req, wait_s, &last);
+            if (!pending.empty()) {
+                r.fail(pending.front());
+                for (size_t i = 1; i < pending.size(); ++i) r.note(pending[i]);
+            }
+            r.pending = true;
             return UG_EXIT_NO_VERDICT;
         }
         why_here = L"the guard service could not be asked (" + why + L")";
@@ -1955,7 +2211,11 @@ static bool svc_process_restore_request() {
     wchar_t buf[160];
     swprintf_s(buf, L"guard: restore request %s accepted", req.allow ? L"allow" : L"block");
     log_line(buf);
+    // Publish progress from here on: the caller is waiting for minutes, and the
+    // steps it sees come from the operation itself, not from a guess.
+    progress_begin(req.id, req.allow);
     op_result r = svc_gate_op(req.allow, req.force);
+    progress_phase(L"finishing");
     ug_restore_ack ack;
     ack.id = req.id;
     ack.status = r.ok ? L"ok" : L"partial";
@@ -1967,6 +2227,7 @@ static bool svc_process_restore_request() {
         log_line(L"guard: cannot write the verdict");
     }
     ug_remove_request(g_data_dir, req.id);
+    progress_end();
     log_line(r.ok ? L"guard: restore request finished" : L"guard: restore request finished incomplete");
     return true;
 }
@@ -2182,6 +2443,7 @@ struct model {
     bool guard_running = false;
     bool has_result = false;
     bool last_ok = true;
+    bool last_pending = false;  // the last operation is still running in the guard
     std::vector<std::wstring> notes;
     std::wstring clock;
     std::wstring last_update;
@@ -2368,11 +2630,11 @@ static std::wstring signature(const model& m) {
     const long long age_min = m.tasks_measured_at > 0 ? (ug_now_seconds() - m.tasks_measured_at) / 60 : -1;
     unsigned intervention_hash = 0;
     for (const wchar_t c : m.last_intervention) intervention_hash = intervention_hash * 31u + (unsigned)c;
-    swprintf_s(buf, L"%d|%u|%u|%u|%d|%d|%d|%d|%s|%d|%d|%d|%d|%lld|%u",
+    swprintf_s(buf, L"%d|%u|%u|%u|%d|%d|%d|%d|%s|%d|%d|%d|%d|%lld|%d|%u",
                (int)m.mode, m.wu.start, m.uso.start, m.medic.start,
                m.tasks_disabled, m.tasks_total, m.guard_installed ? 1 : 0, m.guard_running ? 1 : 0,
                m.clock.c_str(), m.wu.ok ? 1 : 0, (int)m.notes.size(), m.tasks_stale ? 1 : 0,
-               m.medic_protected ? 1 : 0, age_min, intervention_hash);
+               m.medic_protected ? 1 : 0, age_min, m.last_pending ? 1 : 0, intervention_hash);
     return buf;
 }
 
@@ -2497,10 +2759,14 @@ static void draw(Graphics& g, float w, const model& m, int hover) {
     RectF notes_card = R(pad, 504, card_w, 96);
     fill_round(g, notes_card, 10 * g_scale, k_card, k_border);
     bool failed = m.has_result && !m.last_ok;
-    const wchar_t* notes_title = failed ? L"نتیجه‌ی آخرین عملیات: ناقص" :
+    // A transition the guard is still working on is not a failure: the card says
+    // it is pending instead of painting it red.
+    bool pending = m.has_result && m.last_pending && !m.last_ok;
+    const wchar_t* notes_title = pending ? L"نتیجه‌ی آخرین عملیات: در انتظار داوری" :
+                                 failed ? L"نتیجه‌ی آخرین عملیات: ناقص" :
                                  m.has_result ? L"نتیجه‌ی آخرین عملیات: موفق" :
                                  m.mode == gate_mode::partial ? L"دلیل وضعیت ناقص" : L"گزارش وضعیت";
-    Color title_color = failed ? k_red : (!m.has_result && m.mode == gate_mode::partial) ? k_amber : k_sub;
+    Color title_color = pending ? k_amber : failed ? k_red : (!m.has_result && m.mode == gate_mode::partial) ? k_amber : k_sub;
     label(g, notes_title, R(pad + 16, 512, card_w - 32, 18), 11, title_color, true, true, StringAlignmentFar);
     int shown = (int)m.notes.size();
     if (shown > 4) shown = 4;
@@ -2534,6 +2800,7 @@ static std::wstring g_sig;
 static void record_result(const op_result& r) {
     g_model.has_result = true;
     g_model.last_ok = r.ok;
+    g_model.last_pending = r.pending;
     g_model.notes.clear();
     if (!r.summary.empty()) g_model.notes.push_back(r.summary);
     // A documented exception (a launch-protected service that stays disabled) is
@@ -2667,7 +2934,9 @@ static LRESULT WINAPI ui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // refusal note tells the operator about it when Windows is servicing.
             const bool force = id == 1 && (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             op_result r;
-            gate_op(id == 2, force, r);
+            // The window cannot repaint while it waits, so it keeps its short wait and
+            // reports a still-running transition as pending; the guard carries on.
+            gate_op(id == 2, force, r, k_window_wait_s);
             record_result(r);
         }
         else if (id == 6) record_result(g_model.guard_installed ? guard_remove() : guard_install());
@@ -2783,17 +3052,27 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     g_exe_path = path;
     ensure_data_dir();
 
+    std::vector<std::wstring> args;
     int argc = 0;
-    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    std::wstring arg = (argv && argc > 1) ? std::wstring(argv[1]) : L"";
-    const bool force = argv && argc > 2 && std::wstring(argv[2]) == L"--force";
-    if (argv) LocalFree(argv);
+    if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
+        for (int i = 1; i < argc; ++i) args.push_back(argv[i]);
+        LocalFree(argv);
+    }
+    const std::wstring arg = args.empty() ? L"" : args[0];
 
     if (arg == L"--svc") return run_as_service();
     if (arg == L"--status") { out(status_report(false)); return 0; }
     if (arg == L"--block" || arg == L"--allow") {
+        // A malformed option is a request this command cannot form; say so instead
+        // of falling through to the window with a typo in hand.
+        const gate_args parsed = parse_gate_args(args);
+        if (!parsed.ok) {
+            out(parsed.error + L"\r\n");
+            out(L"usage: UpdateGate.exe --allow|--block [--wait=<seconds>] [--force]\r\n");
+            return k_exit_usage;
+        }
         op_result r;
-        const int code = gate_op(arg == L"--allow", force, r);
+        const int code = gate_op(parsed.allow, parsed.force, r, parsed.wait_s);
         for (const auto& n : r.notes) out(n + L"\r\n");
         out(status_report(true));
         return code;
@@ -2809,6 +3088,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         return r.ok ? 0 : 1;
     }
     if (arg == L"--enforce") { enforce_quiet(true); return 0; }
+    if (arg.compare(0, 2, L"--") == 0) {
+        out(L"unknown option: " + arg + L"\r\n");
+        out(L"usage: UpdateGate.exe --status|--allow|--block|--install-guard|--remove-guard|--enforce\r\n");
+        out(L"       UpdateGate.exe --allow|--block [--wait=<seconds>]\r\n");
+        return k_exit_usage;
+    }
     return run_gui();
 }
 

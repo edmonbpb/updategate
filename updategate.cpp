@@ -612,7 +612,7 @@ static bool updates_gated() {
 }
 
 static bool recovery_needed() {
-    if (GetFileAttributesW(data_path(L"state.ini").c_str()) != INVALID_FILE_ATTRIBUTES) return true;
+    if (read_mode() != gate_mode::allowed) return true;
     if (GetFileAttributesW(data_path(L"snapshot.ini").c_str()) != INVALID_FILE_ATTRIBUTES) return true;
     if (GetFileAttributesW(data_path(L"snapshot.bak").c_str()) != INVALID_FILE_ATTRIBUTES) return true;
     return updates_gated();
@@ -1206,7 +1206,7 @@ static void draw(Graphics& g, float w, const model& m, int hover) {
     const wchar_t* hero_title = locked ? L"آپدیت‌های ویندوز قفل است" :
                                 open ? L"آپدیت‌های ویندوز باز است" :
                                 (m.has_result && !m.last_ok) ? L"عملیات کامل نشد" :
-                                (m.intent == gate_mode::allowed ? L"آزادسازی کامل نشد" : L"قفل به‌طور کامل اعمال نشد");
+                                (m.intent == gate_mode::allowed ? L"بخشی از آپدیت‌ها غیرفعال است" : L"قفل به‌طور کامل اعمال نشد");
     const wchar_t* hero_body = locked ? L"ویندوز نمی‌تواند به‌روزرسانی نصب کند. برای اجازه دادن، دکمه‌ی سبز را بزن." :
                                open ? L"ویندوز می‌تواند به‌روزرسانی نصب کند. برای بستن، دکمه‌ی قرمز را بزن." :
                                L"وضعیت ناقص است؛ بخشی از سرویس‌ها یا تسک‌های آپدیت در وضعیت مورد انتظار نیستند.";

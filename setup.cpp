@@ -1,6 +1,7 @@
 ﻿// language: C++, file: setup.cpp, target: Windows 10/11 x64, MSVC
 // UpdateGate installer: embeds the app, installs service + shortcut + uninstall entry.
 #include "aclcheck.h"
+#include "autostart.h"
 #include "servicecfg.h"
 #include "arp.h"
 #include "confirm.h"
@@ -449,12 +450,25 @@ static void kill_running_app() {
     CloseHandle(snap);
 }
 
+// Per-account HKCU\...\Run entry, written from the installer so "run at login"
+// works out of the box and can still be toggled in the app later. The elevated
+// installer writes the hive of the account that launched it.
+static bool set_autostart(bool enabled, std::wstring& why) {
+    DWORD error = 0;
+    const bool ok = enabled
+        ? ug_autostart::write(HKEY_CURRENT_USER, ug_autostart::k_run_key, ug_autostart::k_run_value,
+                              ug_autostart::command_for(app_path()), &error)
+        : ug_autostart::remove(HKEY_CURRENT_USER, ug_autostart::k_run_key, ug_autostart::k_run_value, &error);
+    if (!ok) why = L"registry error " + std::to_wstring(error);
+    return ok;
+}
+
 // Runs the install steps. `progress` is called at every step boundary (the window
 // posts it to the UI thread), `cancelled_by_user` is polled at the same boundaries,
 // and `cancelled` comes back true when a request was honoured. Nothing here touches
 // the window: it runs on the worker thread, which is what keeps the installer
 // responsive and makes Cancel possible at all.
-static bool do_install_steps(bool want_service, bool want_shortcut,
+static bool do_install_steps(bool want_service, bool want_shortcut, bool want_login,
                              const std::function<void(ug_install_step)>& progress,
                              const std::function<bool()>& cancelled_by_user, std::wstring& log, bool& cancelled) {
     cancelled = false;
@@ -535,15 +549,27 @@ static bool do_install_steps(bool want_service, bool want_shortcut,
             ok = false;
         }
     }
+    if (!boundary(ug_install_step::login)) return abort_if_cancelled();
+    if (want_login) {
+        std::wstring why;
+        if (!set_autostart(true, why)) {
+            setup_log(L"install: run-at-login step failed");
+            log += L"ثبت «اجرا در ورود به ویندوز» ناموفق بود.\r\n";
+            ok = false;
+        }
+    } else {
+        std::wstring why;
+        set_autostart(false, why);
+    }
     if (!boundary(ug_install_step::arp)) return abort_if_cancelled();
     if (!write_uninstall_entry(log)) ok = false;
-    if (progress) progress(ug_install_step::done);
+    boundary(ug_install_step::done);
     return ok;
 }
 
 static bool do_install(std::wstring& log) {
     bool cancelled = false;
-    return do_install_steps(true, true, nullptr, nullptr, log, cancelled);
+    return do_install_steps(true, true, true, nullptr, nullptr, log, cancelled);
 }
 
 static bool do_uninstall(std::wstring& log, ug_restore_verdict& verdict,
@@ -568,6 +594,10 @@ static bool do_uninstall(std::wstring& log, ug_restore_verdict& verdict,
     }
     report(ug_uninstall_step::remove_files, ug_uninstall_percent(ug_uninstall_step::remove_files));
     remove_shortcut();
+    {
+        std::wstring why;
+        set_autostart(false, why);
+    }
     remove_uninstall_entry();
     std::wstring uninstaller = g_install_dir + L"\\Uninstall.exe";
     DeleteFileW((g_install_dir + L"\\UpdateGate.exe").c_str());
@@ -602,6 +632,7 @@ static bool g_removing = false;
 static bool opt_shortcut = true;
 static bool opt_service = true;
 static bool opt_run = true;
+static bool opt_login = true;
 static float g_scale = 1.0f;
 
 enum class outcome { ok, failed, cancelled };
@@ -615,6 +646,7 @@ struct setup_job {
     bool removing = false;
     bool want_service = true;
     bool want_shortcut = true;
+    bool want_login = true;
     bool ok = false;
     bool cancelled = false;
     std::wstring log;
@@ -642,7 +674,10 @@ static const Color k_amber(0xF2, 0xA6, 0x3B);
 static const Color k_dim(0x6C, 0x76, 0x86);
 
 enum { PAGE_WELCOME, PAGE_PATH, PAGE_OPTIONS, PAGE_BUSY, PAGE_DONE };
-enum { ID_NONE, ID_NEXT, ID_CANCEL, ID_BROWSE, ID_REMOVE, ID_FINISH, ID_CHK_SHORTCUT, ID_CHK_SERVICE, ID_CHK_RUN };
+enum {
+    ID_NONE, ID_NEXT, ID_CANCEL, ID_BROWSE, ID_REMOVE, ID_FINISH,
+    ID_CHK_SHORTCUT, ID_CHK_SERVICE, ID_CHK_RUN, ID_CHK_LOGIN
+};
 
 static float S(float v) { return v * g_scale; }
 static RectF R(float x, float y, float w, float h) { return RectF(S(x), S(y), S(w), S(h)); }
@@ -771,10 +806,10 @@ static void paint(HWND hwnd, HDC dc) {
         label(g, L"حدود 0.5 مگابایت فضا لازم است.", R(x, 262, cw, 18), 11, k_dim, false, true, StringAlignmentFar);
     } else if (g_page == PAGE_OPTIONS) {
         label(g, L"گزینه‌های نصب", R(x, 100, cw, 30), 17, k_text, true, true, StringAlignmentFar);
-        const wchar_t* rows[3] = {L"ساخت شورتکات در منوی استارت", L"نصب سرویس نگهبان برای محافظت دائمی",
-                                  L"اجرای برنامه بعد از نصب"};
-        bool vals[3] = {opt_shortcut, opt_service, opt_run};
-        for (int i = 0; i < 3; i++) {
+        const wchar_t* rows[4] = {L"ساخت شورتکات در منوی استارت", L"نصب سرویس نگهبان برای محافظت دائمی",
+                                  L"اجرای برنامه بعد از نصب", L"اجرا در ورود به ویندوز (در سینی)"};
+        bool vals[4] = {opt_shortcut, opt_service, opt_run, opt_login};
+        for (int i = 0; i < 4; i++) {
             RectF c = chk_rect(w, i);
             draw_checkbox(g, R(c.X, c.Y, c.Width, c.Height), vals[i]);
             label(g, rows[i], R(x, c.Y - 1, cw - 34, 26), 13, k_text, false, true, StringAlignmentFar);
@@ -905,7 +940,7 @@ static DWORD WINAPI setup_worker(void*) {
                          static_cast<LPARAM>(percent));
         });
     } else {
-        g_job.ok = do_install_steps(g_job.want_service, g_job.want_shortcut,
+        g_job.ok = do_install_steps(g_job.want_service, g_job.want_shortcut, g_job.want_login,
                                     [](ug_install_step step) {
                                         PostMessageW(g_hwnd, WM_SETUP_PROGRESS,
                                                      static_cast<WPARAM>(static_cast<int>(step)),
@@ -922,6 +957,7 @@ static void start_job(bool removing) {
     g_job.removing = removing;
     g_job.want_service = opt_service;
     g_job.want_shortcut = opt_shortcut;
+    g_job.want_login = opt_login;
     g_cancel_requested = false;
     g_removing = removing;
     g_confirmer.cancel();
@@ -969,7 +1005,7 @@ static int hit_test(float w, float x, float y) {
         if (in(RectF(inner_x() + cw - 150 - 10, 196 + 9, 150, 36))) return ID_BROWSE;
     }
     if (g_page == PAGE_OPTIONS) {
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 4; i++) {
             RectF c = chk_rect(w, i);
             RectF row(inner_x(), c.Y - 6, inner_w(w), 34);
             if (in(row)) return ID_CHK_SHORTCUT + i;
@@ -1080,8 +1116,8 @@ static LRESULT WINAPI proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             choose_folder();
         } else if (id == ID_FINISH) {
             finish_and_close();
-        } else if (id >= ID_CHK_SHORTCUT && id <= ID_CHK_RUN) {
-            bool* targets[3] = {&opt_shortcut, &opt_service, &opt_run};
+        } else if (id >= ID_CHK_SHORTCUT && id <= ID_CHK_LOGIN) {
+            bool* targets[4] = {&opt_shortcut, &opt_service, &opt_run, &opt_login};
             *targets[id - ID_CHK_SHORTCUT] = !*targets[id - ID_CHK_SHORTCUT];
             InvalidateRect(hwnd, nullptr, FALSE);
         }
@@ -1136,11 +1172,12 @@ static int run_gui() {
     wc.lpszClassName = L"UpdateGateSetup";
     RegisterClassExW(&wc);
 
-    g_scale = GetDpiForSystem() / 96.0f;
+    const DWORD style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_POPUP;
+    const UINT dpi = GetDpiForSystem();
+    g_scale = dpi / 96.0f;
     RECT rc = {0, 0, (LONG)(640 * g_scale), (LONG)(448 * g_scale)};
-    AdjustWindowRectEx(&rc, WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_POPUP, FALSE, 0);
-    g_hwnd = CreateWindowExW(0, L"UpdateGateSetup", L"نصب UpdateGate",
-                             WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_POPUP, CW_USEDEFAULT, CW_USEDEFAULT,
+    AdjustWindowRectExForDpi(&rc, style, FALSE, 0, dpi);
+    g_hwnd = CreateWindowExW(0, L"UpdateGateSetup", L"نصب UpdateGate", style, CW_USEDEFAULT, CW_USEDEFAULT,
                              rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, wc.hInstance, nullptr);
     if (!g_hwnd) return 1;
     BOOL dark = TRUE;

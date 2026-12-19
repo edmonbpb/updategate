@@ -16,7 +16,7 @@
 #include <windows.h>
 #include <string>
 
-enum class ug_install_step { path, directory, close_previous, write_files, install_service, shortcut, arp, done };
+enum class ug_install_step { path, directory, close_previous, write_files, install_service, shortcut, login, arp, done };
 
 inline constexpr int ug_install_percent(ug_install_step step) {
     switch (step) {
@@ -26,6 +26,7 @@ inline constexpr int ug_install_percent(ug_install_step step) {
     case ug_install_step::write_files: return 46;
     case ug_install_step::install_service: return 70;
     case ug_install_step::shortcut: return 86;
+    case ug_install_step::login: return 90;
     case ug_install_step::arp: return 94;
     case ug_install_step::done: return 100;
     }
@@ -40,6 +41,7 @@ inline const wchar_t* ug_install_text(ug_install_step step) {
     case ug_install_step::write_files: return L"نوشتن فایل‌های برنامه";
     case ug_install_step::install_service: return L"ثبت سرویس نگهبان";
     case ug_install_step::shortcut: return L"ساخت شورتکات منوی استارت";
+    case ug_install_step::login: return L"ثبت اجرای خودکار در ورود";
     case ug_install_step::arp: return L"ثبت در «برنامه‌ها و ویژگی‌ها»";
     case ug_install_step::done: return L"پایان";
     }

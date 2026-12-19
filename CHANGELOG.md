@@ -5,6 +5,39 @@ All notable changes to UpdateGate are documented here. Versions come from
 
 ## [Unreleased]
 
+### Added
+
+- `blocked_tasks.ini`: the exact set of tasks the gate disabled, written when a block or a guard
+  pass changes a task, under a file lock and with the same atomic replace as every other state file.
+  Restore uses the union of the snapshot and this ledger, plus the tracked-folder rule for a task
+  the snapshot never saw, so a task created or renamed while the gate was blocking is no longer left
+  disabled forever. An entry is removed only after the task was verifiably enabled or no longer
+  exists.
+- Mid-install guard: `--block` reads the state Windows writes around servicing
+  (`WindowsUpdate\Auto Update\RebootRequired`, Component Based Servicing `RebootPending` and
+  `PackagesPending`, a `PendingFileRenameOperations` entry for a Windows servicing path, and a
+  running task in the tracked update folders). If an update is pending or installing it refuses with
+  exit code `6` and names the evidence, instead of stopping the services underneath the install.
+  `--block --force` (Shift+click the red button) is the documented override; the guard pauses its
+  enforcement while Windows is actively servicing, and resumes when that work ends.
+- `intervention` lines in `guard.log`: every corrective change (a service or task re-disabled by
+  the guard, a service, task or legacy policy value re-enabled by a restore) is one compact line,
+  `intervention kind=re-disable target=service:wuauserv count=3`. The count covers the current log
+  and one rotated file, and `--status` and the window show the newest line.
+
+### Changed
+
+- The policy layer is gone: blocks and guard passes no longer write `NoAutoUpdate` or
+  `AUOptions`. Neither can block Windows 10/11 (`NoAutoUpdate` is supported on Windows XP only and
+  `AUOptions=1` is not a valid option), so the notes and the status no longer claim a policy change.
+  `--status` prints `policy: not managed`. A snapshot written by a pre-1.2 build still records those
+  two values and `--allow` restores or removes them once, described as a `legacy policy`.
+- `snapshot.ini` no longer records policy values, and a fresh snapshot carries no `reg_` lines.
+- Enable updates re-enables every disabled task in the four tracked update folders, including a task
+  that was already disabled before the first block: the gate has no stable task identity across a
+  rename, so the tracked folders are the safe unit. The README says this instead of implying the
+  snapshot can tell the gate's change from the user's.
+
 ## [1.1.1] - 2026-12-19
 
 Everything `--allow` could not do with an administrator token now runs in the SYSTEM guard, and the

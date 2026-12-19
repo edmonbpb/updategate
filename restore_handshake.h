@@ -51,6 +51,9 @@ inline constexpr int UG_EXIT_OK = 0;
 inline constexpr int UG_EXIT_INCOMPLETE = 1;
 inline constexpr int UG_EXIT_NO_VERDICT = 3;  // the guard did not answer in time
 inline constexpr int UG_EXIT_REFUSED = 4;     // the guard refused or expired the request
+// --block refused because Windows is servicing or waiting to finish an update.
+// Stopping the update services in that window can break the install.
+inline constexpr int UG_EXIT_UPDATE_IN_PROGRESS = 6;
 
 enum ug_request_state : int {
     UG_REQUEST_NONE = 0,  // nothing pending
@@ -61,6 +64,10 @@ enum ug_request_state : int {
 struct ug_restore_request {
     std::wstring id;
     bool allow = true;
+    // --block --force: block even though Windows reports an update pending or in
+    // progress. A guard from 1.1.x ignores this key and blocks regardless, which is
+    // why the calling app also checks before it writes a request.
+    bool force = false;
     long long created = 0;
     long long expires = 0;
 };
@@ -144,11 +151,13 @@ inline std::wstring ug_request_text(const ug_restore_request& req) {
     text += L"\r\nId=" + req.id;
     text += L"\r\nCreated=" + std::to_wstring(req.created);
     text += L"\r\nExpires=" + std::to_wstring(req.expires);
+    if (req.force) text += L"\r\nForce=1";
     text += L"\r\n";
     return text;
 }
 
 inline bool ug_parse_request(const std::wstring& text, ug_restore_request& req, std::wstring& why) {
+    req.force = false;  // a reused struct must not keep a Force from the previous parse
     std::wstring op;
     bool have_id = false;
     bool have_created = false;
@@ -170,6 +179,8 @@ inline bool ug_parse_request(const std::wstring& text, ug_restore_request& req, 
             have_created = ug_parse_seconds(value, req.created);
         } else if (key == L"Expires") {
             have_expires = ug_parse_seconds(value, req.expires);
+        } else if (key == L"Force") {
+            req.force = value == L"1";
         }
         // Unknown keys are ignored so a newer writer cannot break an older guard.
     }

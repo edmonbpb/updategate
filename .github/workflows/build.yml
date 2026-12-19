@@ -6,27 +6,54 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Build app and installer
         shell: cmd
         run: build_setup.bat
 
-      - name: Report sizes
+      - name: Smoke test the CLI
+        shell: pwsh
+        run: |
+          $statusPath = Join-Path $PWD 'status.txt'
+          $p = Start-Process -FilePath (Join-Path $PWD 'UpdateGate.exe') -ArgumentList '--status' `
+            -Wait -PassThru -NoNewWindow -RedirectStandardOutput $statusPath `
+            -RedirectStandardError (Join-Path $PWD 'status.err.txt')
+          $out = Get-Content $statusPath
+          $out
+          Get-Content (Join-Path $PWD 'status.err.txt')
+          if ($p.ExitCode -ne 0) {
+            throw "UpdateGate.exe --status exited with $($p.ExitCode)"
+          }
+          if (-not ($out -match '^mode: (blocked|allowed)$')) {
+            throw "unexpected --status output"
+          }
+
+      - name: Report version and write SHA256SUMS
         shell: pwsh
         run: |
           Get-Item UpdateGate.exe, UpdateGateSetup.exe |
-            Select-Object Name, Length |
-            Format-Table -AutoSize |
-            Out-String |
-            Write-Host
+            ForEach-Object { '{0}: {1} bytes, version {2}' -f $_.Name, $_.Length, $_.VersionInfo.ProductVersion }
+          $lines = Get-FileHash UpdateGate.exe, UpdateGateSetup.exe -Algorithm SHA256 |
+            ForEach-Object { '{0}  {1}' -f $_.Hash.ToLower(), (Split-Path $_.Path -Leaf) }
+          [System.IO.File]::WriteAllText((Join-Path $PWD 'SHA256SUMS'), ($lines -join "`n") + "`n",
+            [System.Text.Encoding]::ASCII)
+          Get-Content SHA256SUMS
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: UpdateGateSetup
-          path: UpdateGateSetup.exe
+          path: |
+            UpdateGateSetup.exe
+            UpdateGate.exe
+            SHA256SUMS
           if-no-files-found: error

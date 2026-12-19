@@ -13,6 +13,7 @@
 #include <vector>
 #include <functional>
 #include <cstdio>
+#include "version.h"
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "advapi32.lib")
@@ -30,6 +31,10 @@ using namespace Gdiplus;
 #define PAYLOAD_README 203
 
 static std::wstring g_install_dir = L"C:\\Program Files\\UpdateGate";
+static std::wstring app_version() {
+    return std::to_wstring(APP_VER_MAJOR) + L"." + std::to_wstring(APP_VER_MINOR) + L"." +
+           std::to_wstring(APP_VER_PATCH);
+}
 static const wchar_t* k_service = L"UpdateGateGuard";
 static std::wstring app_path() { return g_install_dir + L"\\UpdateGate.exe"; }
 static const wchar_t* k_uninstall_key = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\UpdateGate";
@@ -188,7 +193,7 @@ static void write_uninstall_entry() {
     };
     set(L"DisplayName", L"UpdateGate");
     set(L"Publisher", L"UpdateGate");
-    set(L"DisplayVersion", L"1.0.0");
+    set(L"DisplayVersion", app_version());
     set(L"DisplayIcon", icon);
     set(L"InstallLocation", g_install_dir);
     set(L"UninstallString", L"\"" + uninstaller + L"\" --uninstall");
@@ -445,7 +450,7 @@ static void paint(HWND hwnd, HDC dc) {
             label(g, L"به UpdateGate خوش آمدید", R(x, 100, cw, 34), 20, k_text, true, true, StringAlignmentFar);
             label(g, L"این نصب‌کننده برنامه را روی این سیستم نصب می‌کند. بعد از نصب با یک دکمه می‌توانید آپدیت‌های ویندوز را قفل یا آزاد کنید و یک سرویس نگهبان هم اجازه نمی‌دهد ویندوز قفل را بشکند.",
                   R(x, 144, cw, 86), 12.5f, k_sub, false, true, StringAlignmentFar);
-            label(g, L"نسخه 1.0.0", R(x, 240, cw, 18), 11, k_dim, false, true, StringAlignmentFar);
+            label(g, L"نسخه " + app_version(), R(x, 240, cw, 18), 11, k_dim, false, true, StringAlignmentFar);
             label(g, L"فضای لازم: حدود 0.5 مگابایت", R(x, 262, cw, 18), 11, k_dim, false, true, StringAlignmentFar);
             label(g, L"مسیر نصب: " + g_install_dir, R(x, 284, cw, 18), 11, k_dim, false, false, StringAlignmentFar);
         }

@@ -39,7 +39,8 @@ resident guard service exists only if you install it.
 * **Installer wizard.** Five pages: welcome → install folder → options → progress → finish. Start
   Menu shortcut, Programs and Features entry, custom folder, and an uninstall that re-enables
   Windows Update before removing files. The wizard's own counter reads "step x of 3", and Cancel
-  does not stop the install page.
+  stops the install only until the last safe step (once the older install is being replaced); after
+  that the window says so instead of accepting the click.
 * **Stays in the background.** The title-bar close button hides the window to the notification area
   instead of quitting; the tray menu restores it or exits for real.
 
@@ -215,8 +216,8 @@ The guard runs the same executable with `--svc`, registered as:
   because they use the same services.
 * **No code signature.** SmartScreen and UAC show "Unknown publisher"; verify downloads with
   `SHA256SUMS`.
-* **Installer text.** The step counter reads "step x of 3" for a five-page wizard, and Cancel does
-  not interrupt the install page.
+* **Installer text.** The step counter reads "step x of 3" for a five-page wizard, and Cancel
+  interrupts the install only until the last safe step.
 
 ## Project layout
 

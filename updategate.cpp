@@ -1951,9 +1951,10 @@ static void read_model(model& m) {
     const status_file status = read_status_file();
     const long long now = ug_now_seconds();
     const long long age = status.modified_at > 0 ? now - status.modified_at : -1;
-    const bool status_fresh = status.present && age >= 0 && age <= k_status_fresh_s;
+    const bool status_fresh = status.present && age >= 0 && age <= k_status_fresh_s &&
+                              status.starts_known[0] && status.starts_known[1] && status.starts_known[2];
     // One SCM pass for the guard always; for the services only when status.ini is
-    // stale or the guard is not running to keep it current.
+    // stale, incomplete, or its writer is not running to keep it current.
     const scm_snapshot live = query_scm_snapshot(!status_fresh);
     derive_model(m, read_mode(), status, live, status_fresh, now);
     m.autostart = autostart_registered();

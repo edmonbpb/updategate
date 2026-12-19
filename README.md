@@ -4,7 +4,7 @@ A small native Windows app that turns Windows Update on and off with a single cl
 decision enforced in the background with a resident service.
 
 No telemetry and no third-party runtime: one C++ `.exe` (299 KiB as built here) plus a single-file
-installer (531 KiB) that carries the app, the icon and the uninstaller inside it. The app requests
+installer (532 KiB) that carries the app, the icon and the uninstaller inside it. The app requests
 administrator rights on every launch and keeps a small elevated tray process while it is open; the
 resident guard service exists only if you install it.
 

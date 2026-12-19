@@ -313,6 +313,7 @@ inline bool ug_is_safe_task_name(const wchar_t* name) {
         L"\\Microsoft\\Windows\\UpdateOrchestrator\\",
         L"\\Microsoft\\Windows\\WindowsUpdate\\",
         L"\\Microsoft\\Windows\\WaaSMedic\\",
+        L"\\Microsoft\\Windows\\InstallService\\",
     };
     if (!name || !*name) return false;
     const size_t len = std::wcslen(name);

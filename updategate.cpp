@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cwchar>
+#include <cwctype>
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "advapi32.lib")
@@ -41,6 +42,36 @@ static std::wstring g_exe_path;
 // k_idle_poll_ms even when the wake control never arrives.
 static const DWORD k_enforce_interval_ms = 30000;
 static const DWORD k_idle_poll_ms = 2000;
+
+struct task_info { std::wstring name; std::wstring status; };
+
+// What Windows reports about update work that is already under way. `pending` is an
+// update staged and waiting for a reboot; `active` is servicing an update right now
+// (staged packages, files queued for replacement, or a running update task). Both
+// make stopping the update services unsafe, but only `active` pauses the guard's
+// enforcement: a staged update is done installing and must not leave the gate open
+// for as long as the machine stays un-rebooted.
+struct update_activity {
+    bool pending = false;
+    bool active = false;
+    std::vector<std::wstring> reasons;
+};
+
+#ifdef UPDATEGATE_HARNESS
+// Test doubles, present only in a harness build. The shipped binary has none of
+// these and always talks to the real SCM, Task Scheduler and registry.
+static std::vector<task_info>* g_harness_tasks = nullptr;
+static bool (*g_harness_task_apply)(const std::wstring&, bool) = nullptr;
+static bool (*g_harness_task_exists)(const std::wstring&) = nullptr;
+static bool (*g_harness_activity)(bool, update_activity&) = nullptr;
+static DWORD g_harness_launch_level = 0;
+static bool g_harness_launch_override = false;
+static bool (*g_harness_service_apply)(const wchar_t*, DWORD) = nullptr;
+static bool (*g_harness_start_service)(const wchar_t*) = nullptr;
+static int g_harness_policy_writes = 0;
+static int g_harness_policy_deletes = 0;
+static bool g_harness_policy_ok = true;
+#endif
 
 // User-defined service control code the app sends after writing a restore request,
 // so the guard picks it up immediately instead of at its next poll. The request
@@ -139,6 +170,73 @@ static void log_failure(const wchar_t* op, DWORD code) {
     log_line(buf);
 }
 
+// ---------------------------------------------------------------- interventions
+
+// Every corrective change the gate makes after the fact is one compact log line:
+//   intervention kind=re-disable target=service:wuauserv count=3
+// The count field is how many times the same kind and target appear in the retained
+// log, so a tamper loop is visible as a growing number instead of an unreadable wall
+// of identical lines. Restore actions are recorded too (kind=re-enable), which is
+// the "re-enabled something" trail. --status and the window show the latest line.
+struct intervention {
+    std::wstring kind;
+    std::wstring target;
+    int count = 0;
+    std::wstring when;  // HH:MM:SS from the log prefix
+};
+
+static std::wstring intervention_line(const wchar_t* kind, const std::wstring& target, int count) {
+    return std::wstring(L"intervention kind=") + kind + L" target=" + target + L" count=" +
+           std::to_wstring(count);
+}
+
+static int count_interventions(const wchar_t* kind, const std::wstring& target) {
+    const std::wstring needle = std::wstring(L"intervention kind=") + kind + L" target=" + target + L" ";
+    int count = 0;
+    for (const wchar_t* leaf : {L"guard.log", L"guard.log.1"}) {
+        for (const auto& line : ug_split_lines(read_text(data_path(leaf)))) {
+            if (line.find(needle) != std::wstring::npos) ++count;
+        }
+    }
+    return count;
+}
+
+static void log_intervention(const wchar_t* kind, const std::wstring& target) {
+    if (!ensure_data_dir()) return;
+    const int count = count_interventions(kind, target) + 1;
+    log_line(intervention_line(kind, target, count).c_str());
+}
+
+// Reads the newest line out of one log text. Kept separate from the file reads so
+// the window can reuse the text it already loaded for its log tail.
+static bool last_intervention_in(const std::wstring& text, intervention& out) {
+    const auto lines = ug_split_lines(text);
+    for (auto it = lines.rbegin(); it != lines.rend(); ++it) {
+        const size_t at = it->find(L"intervention kind=");
+        if (at == std::wstring::npos) continue;
+        const std::wstring body = it->substr(at);
+        const std::wstring kind_prefix = L"intervention kind=";
+        const size_t kind_end = body.find(L" target=", kind_prefix.size());
+        if (kind_end == std::wstring::npos) continue;
+        const size_t target_begin = kind_end + std::wstring(L" target=").size();
+        const size_t count_at = body.find(L" count=", target_begin);
+        if (count_at == std::wstring::npos) continue;
+        long long count = 0;
+        if (!ug_parse_seconds(body.substr(count_at + std::wstring(L" count=").size()), count)) continue;
+        out.kind = body.substr(kind_prefix.size(), kind_end - kind_prefix.size());
+        out.target = body.substr(target_begin, count_at - target_begin);
+        out.count = static_cast<int>(count);
+        if (it->size() >= 19) out.when = it->substr(11, 8);
+        return true;
+    }
+    return false;
+}
+
+static bool read_last_intervention(intervention& out) {
+    if (last_intervention_in(read_text(data_path(L"guard.log")), out)) return true;
+    return last_intervention_in(read_text(data_path(L"guard.log.1")), out);
+}
+
 static void drain_pipe(HANDLE rd, std::string& out, size_t& drained) {
     char buf[8192];
     for (;;) {
@@ -222,7 +320,20 @@ static std::wstring ansi_to_wide(const std::string& s) {
 
 // ---------------------------------------------------------------- services
 
+#ifdef UPDATEGATE_HARNESS
+struct harness_service { std::wstring name; DWORD start; };
+static std::vector<harness_service>* g_harness_services = nullptr;
+#endif
+
 static bool service_start_type(const wchar_t* name, DWORD& start_type) {
+#ifdef UPDATEGATE_HARNESS
+    if (g_harness_services) {
+        for (const auto& svc : *g_harness_services) {
+            if (svc.name == name) { start_type = svc.start; return true; }
+        }
+        return false;
+    }
+#endif
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) return false;
     SC_HANDLE svc = OpenServiceW(scm, name, SERVICE_QUERY_CONFIG);
@@ -254,6 +365,15 @@ static bool service_state(const wchar_t* name, DWORD& state) {
     }
     CloseServiceHandle(scm);
     return ok;
+}
+
+// One place for the launch-protection query, so a harness can present its own SCM
+// world without reading the real one.
+static DWORD launch_protected(const wchar_t* name) {
+#ifdef UPDATEGATE_HARNESS
+    if (g_harness_launch_override) return g_harness_launch_level;
+#endif
+    return ug_service_launch_protected(name);
 }
 
 static bool set_service_start(const wchar_t* name, DWORD start_type, DWORD* error = nullptr) {
@@ -317,6 +437,32 @@ static bool start_service(const wchar_t* name) {
     return ok;
 }
 
+// The four wrappers below are the only places the engine changes the machine's
+// service or task configuration, and a harness build can replace them. A shipped
+// build calls straight through.
+static bool hx_force_service_start(const wchar_t* name, DWORD start, DWORD* error = nullptr) {
+#ifdef UPDATEGATE_HARNESS
+    if (g_harness_service_apply) {
+        const bool ok = g_harness_service_apply(name, start);
+        if (!ok && error) *error = ERROR_ACCESS_DENIED;
+        if (ok && g_harness_services) {
+            for (auto& svc : *g_harness_services) {
+                if (svc.name == name) svc.start = start;
+            }
+        }
+        return ok;
+    }
+#endif
+    return force_service_start(name, start, error);
+}
+
+static bool hx_start_service(const wchar_t* name) {
+#ifdef UPDATEGATE_HARNESS
+    if (g_harness_start_service) return g_harness_start_service(name);
+#endif
+    return start_service(name);
+}
+
 // What one restore attempt achieved for a gated service. A launch-protected
 // service (WaaSMedicSvc on Windows 10/11) refuses ChangeServiceConfig with access
 // denied even for LocalSystem, so a denial on a protected service is a documented
@@ -334,8 +480,6 @@ static service_restore classify_service_restore(bool known, DWORD measured, DWOR
 }
 
 // ---------------------------------------------------------------- tasks
-
-struct task_info { std::wstring name; std::wstring status; };
 
 // Folder prefixes that belong to Windows Update. schtasks reports one row per
 // trigger, so the folder list is the only thing that decides coverage; the
@@ -405,6 +549,161 @@ static bool task_set_enabled(const std::wstring& name, bool enabled) {
     return code == 0;
 }
 
+// Existence only, no change. Used for a ledger entry that the current enumeration did
+// not return: a task can be absent because it no longer exists, or because this
+// process cannot see the protected part of the tree. A temporary query tells the two
+// apart without guessing from a locale-dependent schtasks message.
+static bool task_exists(const std::wstring& name) {
+    if (!ug_is_safe_task_name(name.c_str())) return false;
+    std::wstring cmd = L"schtasks.exe /query /tn \"" + name + L"\"";
+    std::string raw;
+    DWORD code = (DWORD)-1;
+    if (!run_capture(cmd, raw, &code)) return false;
+    return code == 0;
+}
+
+static std::vector<task_info> hx_enumerate_tasks() {
+#ifdef UPDATEGATE_HARNESS
+    if (g_harness_tasks) return *g_harness_tasks;
+#endif
+    return enumerate_update_tasks();
+}
+
+static bool hx_task_set_enabled(const std::wstring& name, bool enabled) {
+#ifdef UPDATEGATE_HARNESS
+    if (g_harness_task_apply) return g_harness_task_apply(name, enabled);
+#endif
+    return task_set_enabled(name, enabled);
+}
+
+static bool hx_task_exists(const std::wstring& name) {
+#ifdef UPDATEGATE_HARNESS
+    if (g_harness_task_exists) return g_harness_task_exists(name);
+#endif
+    return task_exists(name);
+}
+
+// ---------------------------------------------------------------- blocked-task ledger
+
+// snapshot.ini remembers what the tracked tasks looked like before the first block.
+// That is enough for the tasks Windows had then, but not for a task created or
+// renamed while the gate is already blocking: it is not in the snapshot, so a
+// restore driven by the snapshot alone would leave it disabled for good. This
+// ledger is the exact set of tasks the gate disabled and has not re-enabled yet.
+// Restore uses the union of the snapshot and the ledger, plus the tracked-folder
+// rule for a task the snapshot never saw; entries are removed only after the task
+// was verifiably enabled (or no longer exists).
+struct blocked_task {
+    std::wstring name;
+    long long since = 0;
+};
+
+struct blocked_tasks {
+    std::vector<blocked_task> entries;
+    bool present = false;  // false on a pre-1.2 install that never wrote the ledger
+};
+
+static const wchar_t* k_blocked_tasks_leaf = L"blocked_tasks.ini";
+
+static blocked_tasks load_blocked_tasks() {
+    blocked_tasks ledger;
+    const std::wstring text = read_text(data_path(k_blocked_tasks_leaf));
+    if (text.empty()) return ledger;
+    ledger.present = true;
+    for (const auto& line : ug_split_lines(text)) {
+        if (line.rfind(L"task=", 0) != 0) continue;
+        const size_t eq = line.find(L'=', 5);
+        if (eq == std::wstring::npos) continue;
+        blocked_task entry;
+        entry.name = line.substr(5, eq - 5);
+        if (entry.name.empty() || !ug_is_safe_task_name(entry.name.c_str())) continue;
+        ug_parse_seconds(line.substr(eq + 1), entry.since);
+        bool duplicate = false;
+        for (const auto& known : ledger.entries) {
+            if (known.name == entry.name) { duplicate = true; break; }
+        }
+        if (!duplicate) ledger.entries.push_back(entry);
+    }
+    return ledger;
+}
+
+static bool save_blocked_tasks(const blocked_tasks& ledger) {
+    std::wstring text = L"# UpdateGate blocked-task ledger - tasks this gate disabled and has not restored\r\n";
+    for (const auto& entry : ledger.entries) {
+        text += L"task=" + entry.name + L"=" + std::to_wstring(entry.since) + L"\r\n";
+    }
+    // One atomic replace, same rule as every other state file: readers either see
+    // the previous ledger or the next one, never a truncated one.
+    return write_text(data_path(k_blocked_tasks_leaf), text);
+}
+
+// The app writes the ledger while blocking and the guard writes it when its
+// enforcement pass changes a task, so two processes can race. This file lock makes
+// the read-modify-write single-writer; readers take no lock and rely on the atomic
+// replace. Failure to lock is not fatal: the worst case is a lost entry, which the
+// snapshot and the tracked-folder rule still cover.
+class ledger_lock {
+public:
+    ledger_lock()
+        : handle_(CreateFileW(data_path(L"blocked_tasks.lock").c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+                              nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)) {}
+    ~ledger_lock() {
+        if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
+    }
+    ledger_lock(const ledger_lock&) = delete;
+    ledger_lock& operator=(const ledger_lock&) = delete;
+
+private:
+    HANDLE handle_;
+};
+
+static bool ledger_note_disabled(const std::vector<std::wstring>& names) {
+    if (names.empty()) return true;
+    ledger_lock lock;
+    blocked_tasks ledger = load_blocked_tasks();
+    const long long now = ug_now_seconds();
+    bool changed = false;
+    for (const auto& name : names) {
+        if (!ug_is_safe_task_name(name.c_str())) continue;
+        bool known = false;
+        for (const auto& entry : ledger.entries) {
+            if (entry.name == name) { known = true; break; }
+        }
+        if (!known) {
+            ledger.entries.push_back({name, now});
+            changed = true;
+        }
+    }
+    if (!changed) return true;
+    return save_blocked_tasks(ledger);
+}
+
+// Removes the entries that were restored in this pass. A failed enable keeps its
+// entry, so the next restore retries it and the ledger keeps naming what is still
+// blocked.
+static bool ledger_forget_many(const std::vector<std::wstring>& names) {
+    if (names.empty()) return true;
+    ledger_lock lock;
+    blocked_tasks ledger = load_blocked_tasks();
+    if (!ledger.present) return true;
+    std::vector<blocked_task> kept;
+    bool changed = false;
+    for (const auto& entry : ledger.entries) {
+        bool restored = false;
+        for (const auto& name : names) {
+            if (entry.name == name) { restored = true; break; }
+        }
+        if (restored) {
+            changed = true;
+        } else {
+            kept.push_back(entry);
+        }
+    }
+    if (!changed) return true;
+    ledger.entries.swap(kept);
+    return save_blocked_tasks(ledger);
+}
+
 // ---------------------------------------------------------------- registry
 
 static const wchar_t* AU_KEY = L"SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU";
@@ -441,6 +740,140 @@ static bool reg_delete_value(HKEY root, const wchar_t* sub, const wchar_t* name)
     bool ok = RegDeleteValueW(key, name) == ERROR_SUCCESS;
     RegCloseKey(key);
     return ok;
+}
+
+// Policy values are never written by this version (B4). These wrappers exist only
+// for the one legacy job --allow still has: a snapshot written by a pre-1.2 build
+// may record NoAutoUpdate / AUOptions that build itself changed, and restoring that
+// snapshot must undo them. A harness can replace the registry calls.
+#ifdef UPDATEGATE_HARNESS
+static std::map<std::wstring, reg_value>* g_harness_policy_values = nullptr;
+#endif
+
+static bool policy_write_dword(const wchar_t* name, DWORD value) {
+#ifdef UPDATEGATE_HARNESS
+    g_harness_policy_writes++;
+    if (g_harness_policy_values) (*g_harness_policy_values)[name] = {true, value};
+    return g_harness_policy_ok;
+#else
+    return reg_write_dword(HKEY_LOCAL_MACHINE, AU_KEY, name, value);
+#endif
+}
+
+static bool policy_delete_value(const wchar_t* name) {
+#ifdef UPDATEGATE_HARNESS
+    g_harness_policy_deletes++;
+    if (g_harness_policy_values) g_harness_policy_values->erase(name);
+    return g_harness_policy_ok;
+#else
+    return reg_delete_value(HKEY_LOCAL_MACHINE, AU_KEY, name);
+#endif
+}
+
+static reg_value policy_read(const wchar_t* name) {
+#ifdef UPDATEGATE_HARNESS
+    if (g_harness_policy_values) {
+        const auto found = g_harness_policy_values->find(name);
+        if (found != g_harness_policy_values->end()) return found->second;
+        return {false, 0};
+    }
+#endif
+    return reg_read_dword(HKEY_LOCAL_MACHINE, AU_KEY, name);
+}
+
+// ---------------------------------------------------------------- update activity
+
+// Windows does not expose one "an update is installing" flag, so this reads the
+// state Windows itself writes around servicing. Keys are read-only here; nothing is
+// changed by asking.
+static bool key_exists(HKEY root, const wchar_t* sub) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(root, sub, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return false;
+    RegCloseKey(key);
+    return true;
+}
+
+static bool reg_value_text(HKEY root, const wchar_t* sub, const wchar_t* name, std::wstring& out) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(root, sub, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return false;
+    DWORD bytes = 0, type = 0;
+    bool ok = false;
+    if (RegQueryValueExW(key, name, nullptr, &type, nullptr, &bytes) == ERROR_SUCCESS &&
+        (type == REG_SZ || type == REG_MULTI_SZ) && bytes >= sizeof(wchar_t) && bytes < 65536) {
+        std::vector<wchar_t> raw(bytes / sizeof(wchar_t) + 1);
+        if (RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<LPBYTE>(raw.data()), &bytes) ==
+            ERROR_SUCCESS) {
+            out.assign(raw.data(), bytes / sizeof(wchar_t));
+            ok = true;
+        }
+    }
+    RegCloseKey(key);
+    while (!out.empty() && out.back() == L'\0') out.pop_back();
+    return ok;
+}
+
+// PendingFileRenameOperations is also used by ordinary installers (Edge, drivers),
+// so it only counts as servicing work when a path belongs to Windows servicing.
+static bool servicing_path_listed(const std::wstring& text) {
+    static const wchar_t* const k_markers[] = {
+        L"\\windows\\", L"$windows", L"\\windowsupdate", L"softwaredistribution", L"\\servicing\\", L"winsxs",
+    };
+    std::wstring lowered = text;
+    for (auto& c : lowered) c = static_cast<wchar_t>(std::towlower(c));
+    for (const wchar_t* marker : k_markers) {
+        if (lowered.find(marker) != std::wstring::npos) return true;
+    }
+    return false;
+}
+
+static update_activity detect_update_activity(bool include_tasks) {
+    update_activity activity;
+    if (key_exists(HKEY_LOCAL_MACHINE,
+                   L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update\\RebootRequired")) {
+        activity.pending = true;
+        activity.reasons.push_back(
+            L"an update is installed and waiting for a reboot (WindowsUpdate\\Auto Update\\RebootRequired)");
+    }
+    if (key_exists(HKEY_LOCAL_MACHINE,
+                   L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\RebootPending")) {
+        activity.pending = true;
+        activity.reasons.push_back(
+            L"servicing has a pending reboot (Component Based Servicing\\RebootPending)");
+    }
+    if (key_exists(HKEY_LOCAL_MACHINE,
+                   L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\PackagesPending")) {
+        activity.active = true;
+        activity.reasons.push_back(
+            L"servicing has packages waiting to commit (Component Based Servicing\\PackagesPending)");
+    }
+    std::wstring renames;
+    if (reg_value_text(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager",
+                       L"PendingFileRenameOperations", renames) &&
+        servicing_path_listed(renames)) {
+        activity.active = true;
+        activity.reasons.push_back(
+            L"Windows servicing files are queued for replacement at reboot (PendingFileRenameOperations)");
+    }
+    if (include_tasks) {
+        for (const auto& task : hx_enumerate_tasks()) {
+            if (task.status != L"Running") continue;
+            activity.active = true;
+            activity.reasons.push_back(L"update task is running: " + task.name);
+            if (activity.reasons.size() >= 6) break;
+        }
+    }
+    return activity;
+}
+
+static update_activity hx_detect_update_activity(bool include_tasks) {
+#ifdef UPDATEGATE_HARNESS
+    if (g_harness_activity) {
+        update_activity scripted;
+        if (g_harness_activity(include_tasks, scripted)) return scripted;
+        return update_activity();
+    }
+#endif
+    return detect_update_activity(include_tasks);
 }
 
 // ---------------------------------------------------------------- state
@@ -493,6 +926,10 @@ struct snapshot {
     std::vector<std::pair<std::wstring, std::wstring>> tasks;
     reg_value no_auto_update = {false, 0};
     reg_value au_options = {false, 0};
+    // A pre-1.2 snapshot recorded the policy values that build itself wrote, and
+    // restoring it must undo them. A snapshot this version takes records no policy
+    // at all: 1.2 writes none, so there is nothing to put back.
+    bool policies_recorded = false;
     bool valid = false;
 };
 
@@ -530,10 +967,12 @@ static snapshot load_snapshot_file(const wchar_t* leaf) {
             std::wstring v = line.substr(17);
             s.no_auto_update.exists = v.rfind(L"absent", 0) != 0;
             s.no_auto_update.value = (DWORD)_wtoi(v.c_str());
+            s.policies_recorded = true;
         } else if (line.rfind(L"reg_auoptions=", 0) == 0) {
             std::wstring v = line.substr(14);
             s.au_options.exists = v.rfind(L"absent", 0) != 0;
             s.au_options.value = (DWORD)_wtoi(v.c_str());
+            s.policies_recorded = true;
         }
     }
     s.valid = snapshot_complete(s);
@@ -559,10 +998,14 @@ static bool save_snapshot(const snapshot& s) {
     for (const auto& [name, status] : s.tasks) {
         text += L"task=" + name + L"=" + status + L"\r\n";
     }
-    text += std::wstring(L"reg_noautoupdate=") +
-            (s.no_auto_update.exists ? std::to_wstring(s.no_auto_update.value) : L"absent") + L"\r\n";
-    text += std::wstring(L"reg_auoptions=") +
-            (s.au_options.exists ? std::to_wstring(s.au_options.value) : L"absent") + L"\r\n";
+    // Only a snapshot that really carries policy values writes them back; a fresh
+    // snapshot has policies_recorded == false and stays policy-free.
+    if (s.policies_recorded || s.no_auto_update.exists || s.au_options.exists) {
+        text += std::wstring(L"reg_noautoupdate=") +
+                (s.no_auto_update.exists ? std::to_wstring(s.no_auto_update.value) : L"absent") + L"\r\n";
+        text += std::wstring(L"reg_auoptions=") +
+                (s.au_options.exists ? std::to_wstring(s.au_options.value) : L"absent") + L"\r\n";
+    }
     // Keep the last known-good snapshot as a fallback, then replace atomically.
     snapshot current = load_snapshot_file(L"snapshot.ini");
     if (current.valid) CopyFileW(data_path(L"snapshot.ini").c_str(), data_path(L"snapshot.bak").c_str(), FALSE);
@@ -575,9 +1018,9 @@ static snapshot take_snapshot() {
         DWORD start = 0;
         if (service_start_type(name, start)) s.services.push_back({name, start});
     }
-    for (const auto& t : enumerate_update_tasks()) s.tasks.push_back({t.name, t.status});
-    s.no_auto_update = reg_read_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"NoAutoUpdate");
-    s.au_options = reg_read_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"AUOptions");
+    for (const auto& t : hx_enumerate_tasks()) s.tasks.push_back({t.name, t.status});
+    // No policy values: this version writes none, so recording them here would make
+    // --allow claim it restored something it never changed.
     s.valid = true;
     return s;
 }
@@ -649,7 +1092,7 @@ static assessment assess_state(const std::vector<task_info>& tasks) {
         a.services_total++;
         if (start == SERVICE_DISABLED) {
             a.services_disabled++;
-            if (ug_service_launch_protected(name) != 0) a.services_exempt++;
+            if (launch_protected(name) != 0) a.services_exempt++;
         } else {
             a.reasons.push_back(std::wstring(L"service ") + name + L": start type " + std::to_wstring(start));
         }
@@ -678,9 +1121,35 @@ static gate_mode display_mode(const assessment& a) {
     return gate_mode::partial;
 }
 
-static op_result apply_block() {
+// Refuses the block while Windows is servicing or about to finish an update: the
+// update services are stopped and disabled below, and doing that in the middle of an
+// install can leave the machine half-serviced. --block --force (Shift+click in the
+// window) is the documented override.
+static bool block_allowed_by_activity(bool force, op_result& r) {
+    const update_activity activity = hx_detect_update_activity(true);
+    if (!activity.pending && !activity.active) return true;
+    if (force) {
+        r.note(L"blocking although Windows reports update work in progress (--force)");
+        for (const auto& reason : activity.reasons) r.note(L"in progress: " + reason);
+        log_line(L"block forced while update work was pending");
+        return true;
+    }
+    r.note(L"block refused: Windows is in the middle of update work");
+    for (const auto& reason : activity.reasons) r.note(L"in progress: " + reason);
+    r.note(L"stopping the update services now can break the install. Let it finish (reboot if Windows asks), "
+           L"then block again - or use \"UpdateGate.exe --block --force\" (Shift+click the red button) to block anyway");
+    log_line(L"block refused: update work is pending or in progress");
+    return false;
+}
+
+static op_result apply_block(bool force = false) {
     op_result r;
     ensure_data_dir();
+    if (!block_allowed_by_activity(force, r)) {
+        r.summary = L"block refused: Windows is servicing an update";
+        r.ok = false;
+        return r;
+    }
     snapshot snap = load_snapshot(&r.notes);
     if (!snap.valid) {
         snap = take_snapshot();
@@ -690,7 +1159,7 @@ static op_result apply_block() {
     }
     for (const wchar_t* name : k_gated_services) {
         DWORD error = 0;
-        force_service_start(name, SERVICE_DISABLED, &error);
+        hx_force_service_start(name, SERVICE_DISABLED, &error);
         DWORD measured = 0;
         bool known = service_start_type(name, measured);
         if (known && measured == SERVICE_DISABLED) {
@@ -704,16 +1173,25 @@ static op_result apply_block() {
             r.fail(std::wstring(L"service ") + name + L": state could not be verified");
         }
     }
-    for (const auto& t : enumerate_update_tasks()) {
+    std::vector<std::wstring> disabled_now;
+    for (const auto& t : hx_enumerate_tasks()) {
         if (t.status == L"Disabled") continue;
-        if (task_set_enabled(t.name, false)) r.note(L"task disabled: " + t.name);
-        else r.fail(L"task refused: " + t.name);
+        if (hx_task_set_enabled(t.name, false)) {
+            r.note(L"task disabled: " + t.name);
+            disabled_now.push_back(t.name);
+        } else {
+            r.fail(L"task refused: " + t.name);
+        }
     }
-    if (reg_write_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"NoAutoUpdate", 1)) r.note(L"policy NoAutoUpdate=1");
-    else r.note(L"policy NoAutoUpdate could not be written");
-    if (reg_write_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"AUOptions", 1)) r.note(L"policy AUOptions=1");
-    else r.note(L"policy AUOptions could not be written");
+    if (!ledger_note_disabled(disabled_now)) {
+        r.fail(L"blocked-task ledger could not be written - a task created after the snapshot may not be restored");
+    } else if (!disabled_now.empty()) {
+        r.note(L"blocked-task ledger: " + std::to_wstring(disabled_now.size()) + L" task(s) recorded");
+    }
     refresh_task_counters();
+#ifdef UPDATEGATE_HARNESS
+    r.note(L"guard service: not probed in the harness");
+#else
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (scm) {
         SC_HANDLE svc = OpenServiceW(scm, GUARD_SERVICE, SERVICE_START | SERVICE_QUERY_STATUS);
@@ -726,7 +1204,8 @@ static op_result apply_block() {
         }
         CloseServiceHandle(scm);
     }
-    assessment a = assess_state(enumerate_update_tasks());
+#endif
+    assessment a = assess_state(hx_enumerate_tasks());
     gate_mode derived = a.mode == gate_mode::blocked ? gate_mode::blocked : gate_mode::partial;
     if (write_mode(derived, a.reasons)) {
         r.summary = std::wstring(L"mode: ") + mode_text(derived);
@@ -766,6 +1245,7 @@ struct restore_plan {
     std::vector<std::pair<std::wstring, std::wstring>> tasks;
     reg_value no_auto_update = {false, 0};
     reg_value au_options = {false, 0};
+    bool policies_recorded = false;  // legacy snapshot: undo the values an old build wrote
     bool from_snapshot = false;
 };
 
@@ -777,12 +1257,50 @@ static restore_plan build_restore_plan(op_result& r) {
         plan.tasks = snap.tasks;
         plan.no_auto_update = snap.no_auto_update;
         plan.au_options = snap.au_options;
+        plan.policies_recorded = snap.policies_recorded;
         plan.from_snapshot = true;
         return plan;
     }
     r.note(L"no valid snapshot - restoring Windows Update defaults (wuauserv=3, UsoSvc=2, WaaSMedicSvc=3)");
     for (const auto& [name, start] : k_default_starts) plan.services.push_back({name, start});
     return plan;
+}
+
+struct task_restore_decision {
+    std::wstring name;
+    bool restore = true;    // every disabled tracked task is restored (see below)
+    bool ledgered = false;  // the gate recorded disabling it
+    bool recorded = false;  // the snapshot knows this task at all
+};
+
+// Restore decision for one disabled tracked task. The tracked folders are exactly
+// the Windows Update task set, so every disabled task in them is restored: that
+// covers a task created or renamed after the snapshot, which the ledger may or may
+// not have seen, and it is the only rule that needs no stable task identity. The
+// snapshot and the ledger decide the wording and the retry list, not the direction:
+//   - the ledger names a task the enumeration missed: restore it if it still exists;
+//   - the snapshot knows the task: say "restored", otherwise "created or renamed
+//     after the snapshot".
+// A task disabled by the user before the first block is restored too; the README
+// says so instead of pretending the snapshot can tell the gate's change from the
+// user's.
+static std::vector<task_restore_decision> plan_task_restore(const restore_plan& plan,
+                                                            const blocked_tasks& ledger,
+                                                            const std::vector<task_info>& current) {
+    std::vector<task_restore_decision> decisions;
+    for (const auto& task : current) {
+        if (task.status != L"Disabled") continue;
+        task_restore_decision decision;
+        decision.name = task.name;
+        for (const auto& entry : plan.tasks) {
+            if (entry.first == task.name) { decision.recorded = true; break; }
+        }
+        for (const auto& entry : ledger.entries) {
+            if (entry.name == task.name) { decision.ledgered = true; break; }
+        }
+        decisions.push_back(decision);
+    }
+    return decisions;
 }
 
 static op_result apply_allow() {
@@ -804,14 +1322,19 @@ static op_result apply_allow() {
     }
     restore_plan plan = build_restore_plan(r);
     for (const auto& [name, start] : plan.services) {
+        DWORD before = 0;
+        const bool known_before = service_start_type(name.c_str(), before);
         DWORD error = 0;
-        force_service_start(name.c_str(), start, &error);
+        hx_force_service_start(name.c_str(), start, &error);
         DWORD measured = 0;
         bool known = service_start_type(name.c_str(), measured);
-        const DWORD launch_level = ug_service_launch_protected(name.c_str());
+        const DWORD launch_level = launch_protected(name.c_str());
         switch (classify_service_restore(known, measured, start, error, launch_level)) {
         case service_restore::restored:
             r.note(L"service " + name + L": start type " + std::to_wstring(start));
+            if (known_before && before != start) {
+                log_intervention(L"re-enable", std::wstring(L"service:") + name);
+            }
             break;
         case service_restore::protected_denied:
             // Report the limit instead of failing an otherwise complete restore.
@@ -834,51 +1357,104 @@ static op_result apply_allow() {
             break;
         }
     }
-    auto recorded_disabled = [&](const std::wstring& name) {
-        for (const auto& [task_name, status] : plan.tasks) {
-            if (task_name == name) return status == disabled_text;
-        }
-        return false;
-    };
-    bool have_task_records = !plan.tasks.empty();
-    for (const auto& t : enumerate_update_tasks()) {
-        if (t.status != disabled_text) continue;
-        if (recorded_disabled(t.name)) continue;
-        if (task_set_enabled(t.name, true)) {
-            r.note(have_task_records ? L"task enabled: " + t.name
-                                     : L"task enabled (not recorded in snapshot): " + t.name);
+    const blocked_tasks ledger = load_blocked_tasks();
+    if (!ledger.present) {
+        r.note(L"no blocked-task ledger (pre-1.2 state): tasks are restored from the snapshot and the "
+               L"tracked folders");
+    }
+    const std::vector<task_info> current_tasks = hx_enumerate_tasks();
+    const std::vector<task_restore_decision> task_plan = plan_task_restore(plan, ledger, current_tasks);
+    std::vector<std::wstring> cleared;
+    for (const auto& decision : task_plan) {
+        if (!decision.restore) continue;
+        if (hx_task_set_enabled(decision.name, true)) {
+            cleared.push_back(decision.name);
+            if (decision.ledgered) r.note(L"task enabled (recorded as blocked by the gate): " + decision.name);
+            else if (decision.recorded) r.note(L"task enabled: " + decision.name);
+            else r.note(L"task enabled (created or renamed after the snapshot): " + decision.name);
+            log_intervention(L"re-enable", L"task:" + decision.name);
         } else {
-            r.fail(L"task " + t.name + L": enable refused");
+            r.fail(L"task " + decision.name + L": enable refused");
         }
     }
-    auto restore_policy = [&](const wchar_t* name, const reg_value& original) {
-        if (original.exists) {
-            if (reg_write_dword(HKEY_LOCAL_MACHINE, AU_KEY, name, original.value))
-                r.note(std::wstring(L"policy ") + name + L"=" + std::to_wstring(original.value));
-            else
-                r.fail(std::wstring(L"policy ") + name + L": restore failed");
-        } else {
-            reg_value now = reg_read_dword(HKEY_LOCAL_MACHINE, AU_KEY, name);
-            if (!now.exists) r.note(std::wstring(L"policy ") + name + L": absent");
-            else if (reg_delete_value(HKEY_LOCAL_MACHINE, AU_KEY, name))
-                r.note(std::wstring(L"policy ") + name + L": removed");
-            else
-                r.fail(std::wstring(L"policy ") + name + L": could not be removed");
+    // A ledger entry can name a task the enumeration above did not return: the task
+    // may be gone, or this process may not see that part of the tree. A query tells
+    // the two apart; a task that exists is enabled even when it was not listed, and
+    // one that is gone drops out of the ledger with a note instead of failing the
+    // restore forever.
+    if (!ledger.entries.empty()) {
+        std::vector<std::wstring> missing;
+        for (const auto& entry : ledger.entries) {
+            bool seen = false;
+            for (const auto& task : current_tasks) {
+                if (task.name == entry.name) { seen = true; break; }
+            }
+            if (!seen) missing.push_back(entry.name);
         }
-    };
-    if (plan.from_snapshot) {
+        if (!missing.empty() && current_tasks.empty()) {
+            r.fail(L"task enumeration returned nothing; the blocked-task ledger could not be verified");
+        }
+        for (const auto& name : missing) {
+            if (current_tasks.empty()) break;
+            if (hx_task_exists(name)) {
+                if (hx_task_set_enabled(name, true)) {
+                    cleared.push_back(name);
+                    r.note(L"task enabled (recorded as blocked by the gate): " + name);
+                    log_intervention(L"re-enable", L"task:" + name);
+                } else {
+                    r.fail(L"task " + name + L": enable refused");
+                }
+            } else {
+                cleared.push_back(name);
+                r.note(L"recorded blocked task no longer exists: " + name);
+            }
+        }
+    }
+    if (!cleared.empty() && !ledger_forget_many(cleared)) {
+        r.fail(L"the blocked-task ledger could not be updated after the restore");
+    }
+    // Legacy only: a snapshot written before 1.2 may record the two policy values
+    // that build wrote, and this restore is the one place they are put back or
+    // removed. A 1.2 snapshot records no policy, so nothing here runs.
+    if (plan.policies_recorded) {
+        auto restore_policy = [&](const wchar_t* name, const reg_value& original) {
+            if (original.exists) {
+                const reg_value now = policy_read(name);
+                const bool changed = !now.exists || now.value != original.value;
+                if (!changed) {
+                    r.note(std::wstring(L"legacy policy ") + name + L": already " +
+                           std::to_wstring(original.value));
+                } else if (policy_write_dword(name, original.value)) {
+                    r.note(std::wstring(L"legacy policy ") + name + L"=" + std::to_wstring(original.value) +
+                           L" restored");
+                    log_intervention(L"restore-policy", std::wstring(L"registry:") + name);
+                } else {
+                    r.fail(std::wstring(L"legacy policy ") + name + L": restore failed");
+                }
+            } else {
+                const reg_value now = policy_read(name);
+                if (!now.exists) {
+                    r.note(std::wstring(L"legacy policy ") + name + L": absent, nothing to undo");
+                } else if (policy_delete_value(name)) {
+                    r.note(std::wstring(L"legacy policy ") + name + L": removed");
+                    log_intervention(L"restore-policy", std::wstring(L"registry:") + name);
+                } else {
+                    r.fail(std::wstring(L"legacy policy ") + name + L": could not be removed");
+                }
+            }
+        };
         restore_policy(L"NoAutoUpdate", plan.no_auto_update);
         restore_policy(L"AUOptions", plan.au_options);
-    } else {
-        restore_policy(L"NoAutoUpdate", {false, 0});
-        restore_policy(L"AUOptions", {false, 0});
-        r.note(L"policies reset to Windows defaults");
     }
-    start_service(L"wuauserv");
-    start_service(L"UsoSvc");
-    for (const auto& t : enumerate_update_tasks()) {
-        if (t.status == disabled_text && !recorded_disabled(t.name)) {
-            r.fail(L"task still disabled: " + t.name);
+    hx_start_service(L"wuauserv");
+    hx_start_service(L"UsoSvc");
+    for (const auto& task : hx_enumerate_tasks()) {
+        if (task.status != disabled_text) continue;
+        for (const auto& decision : task_plan) {
+            if (decision.name == task.name && decision.restore) {
+                r.fail(L"task still disabled: " + task.name);
+                break;
+            }
         }
     }
     if (r.ok) {
@@ -967,10 +1543,6 @@ static void write_status_file() {
         service_start_type(name, start);
         text += std::wstring(L"svc=") + name + L"=" + std::to_wstring(start) + L"\r\n";
     }
-    reg_value nau = reg_read_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"NoAutoUpdate");
-    reg_value auo = reg_read_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"AUOptions");
-    text += std::wstring(L"noautoupdate=") + (nau.exists ? std::to_wstring(nau.value) : L"absent") + L"\r\n";
-    text += std::wstring(L"auoptions=") + (auo.exists ? std::to_wstring(auo.value) : L"absent") + L"\r\n";
     int disabled = g_tasks_disabled;
     int total = g_tasks_total;
     long long measured_at = g_tasks_measured_at;
@@ -1008,7 +1580,7 @@ static void count_tasks(const std::vector<task_info>& tasks) {
 // or refused schtasks), not as a machine without update tasks: the old numbers are
 // kept but marked stale so no reader can mistake them for a fresh measurement.
 static bool refresh_task_counters() {
-    const std::vector<task_info> tasks = enumerate_update_tasks();
+    const std::vector<task_info> tasks = hx_enumerate_tasks();
     if (tasks.empty()) {
         g_tasks_stale = true;
         return false;
@@ -1019,21 +1591,50 @@ static bool refresh_task_counters() {
     return true;
 }
 
+static bool g_enforce_paused = false;
+
 static void enforce_quiet(bool full) {
+    // Stopping a service that is in the middle of an install can break the install.
+    // While Windows reports active servicing the guard holds its enforcement back
+    // and says so once; a merely staged update (reboot pending) does not pause it,
+    // otherwise the gate would stand open until the machine happened to reboot.
+    const update_activity activity = hx_detect_update_activity(full);
+    if (activity.active) {
+        if (!g_enforce_paused) {
+            g_enforce_paused = true;
+            log_line(L"guard: enforcement paused - Windows is servicing an update");
+            if (!activity.reasons.empty()) {
+                const std::wstring reason = L"guard: " + activity.reasons.front();
+                log_line(reason.c_str());
+            }
+        }
+        return;
+    }
+    if (g_enforce_paused) {
+        g_enforce_paused = false;
+        log_line(L"guard: enforcement resumed");
+    }
     for (const wchar_t* name : k_gated_services) {
         DWORD start = 0;
         if (service_start_type(name, start) && start != SERVICE_DISABLED) {
-            if (force_service_start(name, SERVICE_DISABLED)) log_line(L"guard: re-disabled a service");
+            if (hx_force_service_start(name, SERVICE_DISABLED)) {
+                log_intervention(L"re-disable", std::wstring(L"service:") + name);
+            }
         }
     }
     if (full) {
-        std::vector<task_info> tasks = enumerate_update_tasks();
+        std::vector<task_info> tasks = hx_enumerate_tasks();
+        std::vector<std::wstring> re_disabled;
         for (auto& t : tasks) {
             if (t.status == L"Disabled") continue;
-            if (task_set_enabled(t.name, false)) {
+            if (hx_task_set_enabled(t.name, false)) {
                 t.status = L"Disabled";
-                log_line(L"guard: re-disabled a task");
+                re_disabled.push_back(t.name);
+                log_intervention(L"re-disable", L"task:" + t.name);
             }
+        }
+        if (!re_disabled.empty() && !ledger_note_disabled(re_disabled)) {
+            log_line(L"guard: re-disabled tasks could not be added to the blocked-task ledger");
         }
         if (tasks.empty()) {
             g_tasks_stale = true;
@@ -1043,16 +1644,12 @@ static void enforce_quiet(bool full) {
             g_tasks_stale = false;
         }
     }
-    reg_value nau = reg_read_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"NoAutoUpdate");
-    if (!nau.exists || nau.value != 1) reg_write_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"NoAutoUpdate", 1);
-    reg_value auo = reg_read_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"AUOptions");
-    if (!auo.exists || auo.value != 1) reg_write_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"AUOptions", 1);
     write_status_file();
 }
 
 static std::wstring status_report(bool compact, bool persian = false) {
     std::wstring out;
-    assessment a = assess_state(enumerate_update_tasks());
+    assessment a = assess_state(hx_enumerate_tasks());
     gate_mode mode = display_mode(a);
     out += persian ? (mode == gate_mode::blocked ? L"حالت: قفل\r\n" :
                       mode == gate_mode::partial ? L"حالت: ناقص\r\n" : L"حالت: آزاد\r\n")
@@ -1071,17 +1668,22 @@ static std::wstring status_report(bool compact, bool persian = false) {
         const wchar_t* state_text = state == SERVICE_RUNNING ? L"running" :
                                     state == SERVICE_STOPPED ? L"stopped" : L"pending";
         std::wstring line = std::wstring(name) + L": " + start_text + L" / " + state_text;
-        const DWORD launch_level = start == SERVICE_DISABLED ? ug_service_launch_protected(name) : 0;
+        const DWORD launch_level = start == SERVICE_DISABLED ? launch_protected(name) : 0;
         if (launch_level != 0) {
             line += L" (launch-protected, level " + std::to_wstring(launch_level) +
                     L": the service manager refuses to change it, even for SYSTEM)";
         }
         out += line + L"\r\n";
     }
-    reg_value nau = reg_read_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"NoAutoUpdate");
-    reg_value auo = reg_read_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"AUOptions");
-    out += std::wstring(L"policy NoAutoUpdate: ") + (nau.exists ? std::to_wstring(nau.value) : L"absent") + L"\r\n";
-    out += std::wstring(L"policy AUOptions: ") + (auo.exists ? std::to_wstring(auo.value) : L"absent") + L"\r\n";
+    out += L"policy: not managed - this version writes no Windows Update policy values\r\n";
+    intervention last_intervention;
+    if (read_last_intervention(last_intervention)) {
+        out += L"intervention: " + last_intervention.kind + L" " + last_intervention.target + L" (" +
+               std::to_wstring(last_intervention.count) + L" time(s)" +
+               (last_intervention.when.empty() ? L"" : L", last at " + last_intervention.when) + L")\r\n";
+    } else {
+        out += L"intervention: none recorded\r\n";
+    }
     out += L"tasks: " + std::to_wstring(a.tasks_total - a.tasks_enabled) + L"/" +
            std::to_wstring(a.tasks_total) + L" disabled\r\n";
     if (!compact) {
@@ -1218,13 +1820,23 @@ static bool write_pending_request(const ug_restore_request& req, std::wstring& w
 // and reachable the work runs there, as SYSTEM, and this call returns the guard's
 // verdict; otherwise the operation runs in this process and says what an
 // administrator token cannot change. Returns the process exit code.
-static int gate_op(bool allow, op_result& r) {
+static int gate_op(bool allow, bool force, op_result& r) {
     r = op_result();
+    // The app checks before it asks anyone, so a refused block is reported at once
+    // with exit code 6 instead of travelling to the guard and back. The guard checks
+    // again on its own side, because the request file could be older or written by
+    // another caller.
+    if (!allow && !block_allowed_by_activity(force, r)) {
+        r.summary = L"block refused: Windows is servicing an update";
+        r.ok = false;
+        return UG_EXIT_UPDATE_IN_PROGRESS;
+    }
     std::wstring why_here;
     if (guard_service_ready(true)) {
         ug_restore_request req;
         req.id = ug_new_request_id();
         req.allow = allow;
+        req.force = force;
         req.created = ug_now_seconds();
         req.expires = req.created + UG_HANDSHAKE_TTL_S;
         std::wstring why;
@@ -1253,7 +1865,7 @@ static int gate_op(bool allow, op_result& r) {
         why_here = L"the guard service is not installed or not running";
     }
     // No guard: do what an administrator can do here, and name what is out of reach.
-    op_result local = allow ? apply_allow() : apply_block();
+    op_result local = allow ? apply_allow() : apply_block(force);
     local.notes.push_back(why_here +
                           L"; this operation ran as an administrator. Tasks Windows protects from "
                           L"administrators and launch-protected services can only be changed by the guard "
@@ -1296,13 +1908,13 @@ static DWORD WINAPI svc_control(DWORD control, DWORD, void*, void*) {
 // The restore itself, called from the service loop. A harness build can replace it
 // so the handshake can be exercised without changing services or tasks.
 #ifdef UPDATEGATE_HARNESS
-static op_result (*g_harness_gate_op)(bool allow) = nullptr;
+static op_result (*g_harness_gate_op)(bool allow, bool force) = nullptr;
 #endif
-static op_result svc_gate_op(bool allow) {
+static op_result svc_gate_op(bool allow, bool force) {
 #ifdef UPDATEGATE_HARNESS
-    if (g_harness_gate_op) return g_harness_gate_op(allow);
+    if (g_harness_gate_op) return g_harness_gate_op(allow, force);
 #endif
-    return allow ? apply_allow() : apply_block();
+    return allow ? apply_allow() : apply_block(force);
 }
 
 static bool svc_process_restore_request() {
@@ -1343,7 +1955,7 @@ static bool svc_process_restore_request() {
     wchar_t buf[160];
     swprintf_s(buf, L"guard: restore request %s accepted", req.allow ? L"allow" : L"block");
     log_line(buf);
-    op_result r = svc_gate_op(req.allow);
+    op_result r = svc_gate_op(req.allow, req.force);
     ug_restore_ack ack;
     ack.id = req.id;
     ack.status = r.ok ? L"ok" : L"partial";
@@ -1574,6 +2186,7 @@ struct model {
     std::wstring clock;
     std::wstring last_update;
     std::wstring last_log;
+    std::wstring last_intervention;
 };
 
 static const Color k_bg(0x0B, 0x0D, 0x10);
@@ -1687,7 +2300,7 @@ static void read_model(model& m) {
     // so its disabled state does not make the gate "partial" once everything else is
     // restored; it is reported on its own row instead.
     m.medic_protected = m.medic.ok && m.medic.start == SERVICE_DISABLED &&
-                        ug_service_launch_protected(L"WaaSMedicSvc") != 0;
+                        launch_protected(L"WaaSMedicSvc") != 0;
     const bool any_restorable_disabled = (m.wu.ok && m.wu.start == SERVICE_DISABLED) ||
                                          (m.uso.ok && m.uso.start == SERVICE_DISABLED) ||
                                          (m.medic.ok && m.medic.start == SERVICE_DISABLED && !m.medic_protected);
@@ -1730,6 +2343,7 @@ static void read_model(model& m) {
     m.clock = buf;
     m.last_update = last_successful_update();
     m.last_log.clear();
+    m.last_intervention.clear();
     std::wstring log = read_text(data_path(L"guard.log"));
     if (!log.empty()) {
         size_t end = log.find_last_of(L'\n');
@@ -1738,6 +2352,11 @@ static void read_model(model& m) {
         size_t stop = end == std::wstring::npos ? log.size() : end;
         m.last_log = log.substr(begin, stop - begin);
     }
+    intervention last;
+    if (last_intervention_in(log, last) || last_intervention_in(read_text(data_path(L"guard.log.1")), last)) {
+        m.last_intervention = last.kind + L" " + last.target + L" x" + std::to_wstring(last.count) +
+                              (last.when.empty() ? L"" : L"  " + last.when);
+    }
 }
 
 struct hit {
@@ -1745,13 +2364,15 @@ struct hit {
 };
 
 static std::wstring signature(const model& m) {
-    wchar_t buf[256];
+    wchar_t buf[300];
     const long long age_min = m.tasks_measured_at > 0 ? (ug_now_seconds() - m.tasks_measured_at) / 60 : -1;
-    swprintf_s(buf, L"%d|%u|%u|%u|%d|%d|%d|%d|%s|%d|%d|%d|%d|%lld",
+    unsigned intervention_hash = 0;
+    for (const wchar_t c : m.last_intervention) intervention_hash = intervention_hash * 31u + (unsigned)c;
+    swprintf_s(buf, L"%d|%u|%u|%u|%d|%d|%d|%d|%s|%d|%d|%d|%d|%lld|%u",
                (int)m.mode, m.wu.start, m.uso.start, m.medic.start,
                m.tasks_disabled, m.tasks_total, m.guard_installed ? 1 : 0, m.guard_running ? 1 : 0,
                m.clock.c_str(), m.wu.ok ? 1 : 0, (int)m.notes.size(), m.tasks_stale ? 1 : 0,
-               m.medic_protected ? 1 : 0, age_min);
+               m.medic_protected ? 1 : 0, age_min, intervention_hash);
     return buf;
 }
 
@@ -1861,10 +2482,17 @@ static void draw(Graphics& g, float w, const model& m, int hover) {
                              : (m.guard_installed ? L"نگهبان نصب است ولی اجرا نمی‌شود" : L"نگهبان نصب نیست"),
           R(pad + 226, 420, card_w - 240, 18), 11, k_sub, false, true);
 
-    RectF log_card = R(pad, 462, card_w, 34);
+    RectF log_card = R(pad, 456, card_w, 42);
     fill_round(g, log_card, 10 * g_scale, k_card, Color(0, 0, 0, 0));
+    // The last corrective change is shown on its own row: a re-disable here means
+    // something put an update service or task back while the gate was blocking.
+    std::wstring intervention_text = m.last_intervention.empty()
+                                         ? L"مداخله‌ای ثبت نشده است"
+                                         : L"آخرین مداخله: " + m.last_intervention;
+    label(g, intervention_text, R(pad + 14, 460, card_w - 28, 16), 10.5f, k_dim_a, false, true,
+          StringAlignmentFar);
     std::wstring tail = m.last_log;
-    label(g, tail.empty() ? L"رویدادی ثبت نشده" : tail, R(pad + 14, 470, card_w - 28, 18), 11, k_dim_a, false);
+    label(g, tail.empty() ? L"رویدادی ثبت نشده" : tail, R(pad + 14, 478, card_w - 28, 16), 10.5f, k_dim_a, false);
 
     RectF notes_card = R(pad, 504, card_w, 96);
     fill_round(g, notes_card, 10 * g_scale, k_card, k_border);
@@ -2035,8 +2663,11 @@ static LRESULT WINAPI ui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONUP: {
         int id = hit_test_at(hwnd, lp);
         if (id == 1 || id == 2) {
+            // Shift+click on the red button is the window's --block --force: the
+            // refusal note tells the operator about it when Windows is servicing.
+            const bool force = id == 1 && (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             op_result r;
-            gate_op(id == 2, r);
+            gate_op(id == 2, force, r);
             record_result(r);
         }
         else if (id == 6) record_result(g_model.guard_installed ? guard_remove() : guard_install());
@@ -2155,13 +2786,14 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     std::wstring arg = (argv && argc > 1) ? std::wstring(argv[1]) : L"";
+    const bool force = argv && argc > 2 && std::wstring(argv[2]) == L"--force";
     if (argv) LocalFree(argv);
 
     if (arg == L"--svc") return run_as_service();
     if (arg == L"--status") { out(status_report(false)); return 0; }
     if (arg == L"--block" || arg == L"--allow") {
         op_result r;
-        const int code = gate_op(arg == L"--allow", r);
+        const int code = gate_op(arg == L"--allow", force, r);
         for (const auto& n : r.notes) out(n + L"\r\n");
         out(status_report(true));
         return code;

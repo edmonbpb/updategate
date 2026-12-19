@@ -34,7 +34,10 @@ jobs:
           if ($p.ExitCode -ne 0) {
             throw "UpdateGate.exe --status exited with $($p.ExitCode)"
           }
-          if (-not ($out -match '^mode: (blocked|allowed)$')) {
+          # The mode is derived from measured state, so `partial` is a valid answer
+          # (a stock runner image ships WaaSMedicSvc disabled while some tracked
+          # InstallService tasks stay enabled). Only a missing or unknown mode fails.
+          if (-not ($out -match '^mode: (blocked|partial|allowed)$')) {
             throw "unexpected --status output"
           }
 

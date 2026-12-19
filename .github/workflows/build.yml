@@ -6,27 +6,49 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Build app and installer
         shell: cmd
         run: build_setup.bat
 
-      - name: Report sizes
+      - name: Smoke test the CLI
+        shell: pwsh
+        run: |
+          $out = & .\UpdateGate.exe --status
+          $out
+          if ($LASTEXITCODE -ne 0) {
+            throw "UpdateGate.exe --status exited with $LASTEXITCODE"
+          }
+          if (-not ($out -match '^mode: (blocked|allowed)$')) {
+            throw "unexpected --status output"
+          }
+
+      - name: Report version and write SHA256SUMS
         shell: pwsh
         run: |
           Get-Item UpdateGate.exe, UpdateGateSetup.exe |
-            Select-Object Name, Length |
-            Format-Table -AutoSize |
-            Out-String |
-            Write-Host
+            ForEach-Object { '{0}: {1} bytes, version {2}' -f $_.Name, $_.Length, $_.VersionInfo.ProductVersion }
+          $lines = Get-FileHash UpdateGate.exe, UpdateGateSetup.exe -Algorithm SHA256 |
+            ForEach-Object { '{0}  {1}' -f $_.Hash.ToLower(), (Split-Path $_.Path -Leaf) }
+          [System.IO.File]::WriteAllText((Join-Path $PWD 'SHA256SUMS'), ($lines -join "`n") + "`n",
+            [System.Text.Encoding]::ASCII)
+          Get-Content SHA256SUMS
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: UpdateGateSetup
-          path: UpdateGateSetup.exe
+          path: |
+            UpdateGateSetup.exe
+            UpdateGate.exe
+            SHA256SUMS
           if-no-files-found: error

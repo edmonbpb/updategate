@@ -4,4 +4,10 @@
 *.pdb
 *.ilk
 *.log
+*.exp
+*.lib
+*.tlog
+out/
 .vs/
+app.png
+SHA256SUMS

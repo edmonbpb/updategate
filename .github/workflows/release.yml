@@ -1,0 +1,64 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag matches version.h
+        shell: pwsh
+        run: |
+          $h = Get-Content version.h -Raw
+          $m = @{}
+          foreach ($name in 'APP_VER_MAJOR', 'APP_VER_MINOR', 'APP_VER_PATCH') {
+            $m[$name] = [int][regex]::Match($h, "$name\s+(\d+)").Groups[1].Value
+          }
+          $expected = 'v{0}.{1}.{2}' -f $m.APP_VER_MAJOR, $m.APP_VER_MINOR, $m.APP_VER_PATCH
+          if ($env:GITHUB_REF_NAME -ne $expected) {
+            throw "tag $env:GITHUB_REF_NAME does not match version.h ($expected)"
+          }
+
+      - name: Build app and installer
+        shell: cmd
+        run: build_setup.bat
+
+      - name: Write SHA256SUMS
+        shell: pwsh
+        run: |
+          $lines = Get-FileHash UpdateGate.exe, UpdateGateSetup.exe -Algorithm SHA256 |
+            ForEach-Object { '{0}  {1}' -f $_.Hash.ToLower(), (Split-Path $_.Path -Leaf) }
+          [System.IO.File]::WriteAllText((Join-Path $PWD 'SHA256SUMS'), ($lines -join "`n") + "`n",
+            [System.Text.Encoding]::ASCII)
+          Get-Content SHA256SUMS
+
+      - name: Create GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $sums = Get-Content SHA256SUMS
+          $notes = @(
+            '## SHA-256'
+            ''
+            '```text'
+            $sums
+            '```'
+            ''
+            'Verify with `sha256sum -c SHA256SUMS` (Git Bash / Linux) or'
+            '`Get-FileHash .\UpdateGateSetup.exe -Algorithm SHA256` (PowerShell).'
+          ) -join "`n"
+          Set-Content release-notes.md $notes -Encoding utf8
+          gh release create $env:GITHUB_REF_NAME UpdateGate.exe UpdateGateSetup.exe SHA256SUMS `
+            --title "UpdateGate $env:GITHUB_REF_NAME" `
+            --notes-file release-notes.md `
+            --verify-tag

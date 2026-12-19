@@ -130,13 +130,16 @@ to the size at which every card still fits, and the notes card grows with the wi
 **Inspecting state.** The *Last event* card shows the newest `guard.log` line in full (hover it for
 the whole line and the log path) and the last intervention. *Copy status* copies exactly what the
 window shows — mode, the three services, the task counters with their age, the guard state, the last
-event and the log path — and *Open log* opens `guard.log`, saying so when it does not exist yet.
+event and the log path — and *Open log* opens a read-only viewer window with the tail of `guard.log`
+(the last 400 lines, up to 128 KiB), the full path and a *Refresh* button. The viewer reads the file
+itself, so it needs no `.log` handler and no other app; when the file does not exist yet the header says so.
 
 ### Closing the window
 
-The close button hides the window to the notification area — the program keeps running. Double-click
-the tray icon (or right-click → *Open UpdateGate*) to bring it back, right-click → *Exit* to really
-quit. Launching the `.exe` again while it is hidden restores the existing window instead of starting
+The close button hides the window to the notification area — the program keeps running. Click the tray
+icon (or right-click → *Open UpdateGate*) to bring it back, right-click → *Exit* to really quit. A single
+click is enough; the shell reports it as `NIN_SELECT` when the icon uses the current notification version,
+and the app also accepts the legacy mouse message. Launching the `.exe` again while it is hidden restores the existing window instead of starting
 a second copy.
 
 ### CLI
@@ -310,8 +313,14 @@ The guard runs the same executable with `--svc`, registered as:
   `reg query HKLM\SYSTEM\CurrentControlSet\Services\WaaSMedicSvc /v LaunchProtected`.
 * **The protected items need the guard.** Windows refuses the Update Orchestrator tasks and the
   Medic service to an administrator token. With the guard installed, `--allow` hands the restore to
-  it and waits for the verdict; without it, the command restores what an administrator can, names
-  the refused tasks and exits 1 instead of claiming a complete restore.
+  it and waits for the verdict; without it, the command restores what an administrator can and lists
+  any task Windows refuses to enable as a named exception.
+* **One `--allow` converges, and a failure ends in a consistent mode.** A refused service or task is
+  retried three times with a short wait, and every retry is one progress line. If an update task still
+  refuses, the restore ends `allowed` with an explicit exception list naming it (the gate is open and
+  the task stays disabled); if a service or a legacy policy value still fails, the whole transition is
+  rolled back to `blocked` with the failing item named, instead of leaving the services half-restored
+  for the guard to contradict. A second `--allow` is no longer needed to finish the first one.
 * **A slow restore is shown as in progress, not as a failure.** `--block`/`--allow` wait up to 600
   seconds for the guard's verdict (`--wait=<seconds>` changes that) and print one line per step from
   `C:\ProgramData\UpdateGate\restore.progress`. If the budget runs out, the command exits `3`, which
@@ -346,7 +355,10 @@ The guard runs the same executable with `--svc`, registered as:
 | `autostart.h` | The per-user `HKCU\...\Run` value for *Run at login*. |
 | `setup_flow.h` | The installer's steps, progress percentage, cancel policy and verified uninstall verdict. |
 | `uiaccess.h` | Accessible names and roles for the painted controls (`IAccPropServices`). |
-| `tests/` | The 107-check installer/ARP/confirmation harness and its build script, run by CI. |
+| `tray_click.h` | The tray notification decoder: legacy mouse messages and the version-4 `NIN_SELECT` / `WM_CONTEXTMENU` forms. |
+| `log_view.h` | The in-app log viewer: the bounded `guard.log` tail read and the open/refresh/close state. |
+| `restore_converge.h` | The `--allow` retry budget and the accounting that decides complete, allowed-with-exceptions or rollback. |
+| `tests/` | The installer/ARP/confirmation, tray/log-viewer and restore-convergence harnesses (223 checks) and their build script, run by CI. |
 | `resource.rc` / `setup.rc` | Icons, manifest, `VERSIONINFO` resources and the installer payload (app, icon, README). |
 | `version.h` | The single version source for the resources, the installer and the ARP entry. |
 | `build.bat` / `build_setup.bat` | One-shot MSVC builds (no project files needed). |

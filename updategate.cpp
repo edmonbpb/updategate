@@ -3,8 +3,11 @@
 #include "aclcheck.h"
 #include "autostart.h"
 #include "restore_handshake.h"
+#include "restore_converge.h"
 #include "servicecfg.h"
 #include "confirm.h"
+#include "log_view.h"
+#include "tray_click.h"
 #include <windows.h>
 #include <windowsx.h>
 #include <shlobj.h>
@@ -19,6 +22,8 @@
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "shell32.lib")
+// The log viewer's edit control uses a real GDI font, not only GDI+ drawing.
+#pragma comment(lib, "gdi32.lib")
 
 #define APP_NAME L"UpdateGate"
 #define GUARD_SERVICE L"UpdateGateGuard"
@@ -878,7 +883,7 @@ static reg_value reg_read_dword(HKEY root, const wchar_t* sub, const wchar_t* na
     return rv;
 }
 
-static bool reg_write_dword(HKEY root, const wchar_t* sub, const wchar_t* name, DWORD value) {
+[[maybe_unused]] static bool reg_write_dword(HKEY root, const wchar_t* sub, const wchar_t* name, DWORD value) {
     HKEY key = nullptr;
     if (RegCreateKeyExW(root, sub, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
         return false;
@@ -888,7 +893,7 @@ static bool reg_write_dword(HKEY root, const wchar_t* sub, const wchar_t* name, 
     return ok;
 }
 
-static bool reg_delete_value(HKEY root, const wchar_t* sub, const wchar_t* name) {
+[[maybe_unused]] static bool reg_delete_value(HKEY root, const wchar_t* sub, const wchar_t* name) {
     HKEY key = nullptr;
     if (RegOpenKeyExW(root, sub, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) return false;
     bool ok = RegDeleteValueW(key, name) == ERROR_SUCCESS;
@@ -1616,6 +1621,75 @@ static std::vector<task_restore_decision> plan_task_restore(const restore_plan& 
     return decisions;
 }
 
+#ifdef UPDATEGATE_HARNESS
+// A harness compresses the retry wait so the convergence cases run in milliseconds;
+// a shipped build always sleeps.
+static void (*g_harness_retry_wait)(DWORD) = nullptr;
+#endif
+
+static void retry_wait(DWORD ms) {
+#ifdef UPDATEGATE_HARNESS
+    if (g_harness_retry_wait) {
+        g_harness_retry_wait(ms);
+        return;
+    }
+#endif
+    Sleep(ms);
+}
+
+// One service restore with bounded retries. A launch-protected refusal is not a
+// transient state: classify_service_restore() already turns it into the documented
+// WaaSMedicSvc exception, so the loop stops instead of retrying a permanent answer.
+struct service_restore_attempt {
+    service_restore status = service_restore::unverified;
+    int attempts = 0;
+    DWORD measured = 0;
+    DWORD error = 0;
+};
+
+static service_restore_attempt restore_service_retry(op_result& r, const std::wstring& name, DWORD start) {
+    service_restore_attempt out;
+    for (int attempt = 1; attempt <= UG_RESTORE_ATTEMPTS; ++attempt) {
+        out.attempts = attempt;
+        DWORD error = 0;
+        hx_force_service_start(name.c_str(), start, &error);
+        DWORD measured = 0;
+        const bool known = service_start_type(name.c_str(), measured);
+        out.measured = measured;
+        out.error = error;
+        out.status = classify_service_restore(known, measured, start, error, launch_protected(name.c_str()));
+        if (out.status == service_restore::restored || out.status == service_restore::protected_denied) return out;
+        if (attempt < UG_RESTORE_ATTEMPTS) {
+            const DWORD wait = ug_restore_retry_ms(attempt);
+            r.note(L"service " + name + L": restore refused (attempt " + std::to_wstring(attempt) + L" of " +
+                   std::to_wstring(UG_RESTORE_ATTEMPTS) + L"), retrying in " + std::to_wstring(wait) + L" ms");
+            retry_wait(wait);
+        }
+    }
+    return out;
+}
+
+// One task enable with bounded retries. The live refusal of
+// \Microsoft\Windows\UpdateOrchestrator\StartOobeAppsScanAfterUpdate happened once,
+// and the same change succeeded on the next `--allow`; this loop reproduces that
+// second call inside the first one.
+static bool enable_task_retry(op_result& r, const std::wstring& name, int* attempts = nullptr) {
+    for (int attempt = 1; attempt <= UG_RESTORE_ATTEMPTS; ++attempt) {
+        if (hx_task_set_enabled(name, true)) {
+            if (attempts) *attempts = attempt;
+            return true;
+        }
+        if (attempt < UG_RESTORE_ATTEMPTS) {
+            const DWORD wait = ug_restore_retry_ms(attempt);
+            r.note(L"task " + name + L": enable refused (attempt " + std::to_wstring(attempt) + L" of " +
+                   std::to_wstring(UG_RESTORE_ATTEMPTS) + L"), retrying in " + std::to_wstring(wait) + L" ms");
+            retry_wait(wait);
+        }
+    }
+    if (attempts) *attempts = UG_RESTORE_ATTEMPTS;
+    return false;
+}
+
 static op_result apply_allow() {
     op_result r;
     ensure_data_dir();
@@ -1634,16 +1708,20 @@ static op_result apply_allow() {
         return r;
     }
     restore_plan plan = build_restore_plan(r);
+    // Every item this restore means to change is accounted for, so the transition
+    // can end complete, allowed with a named exception list, or back at blocked -
+    // never half-restored with the mode file untouched.
+    ug_convergence conv;
+    std::vector<std::wstring> blocking_failures;
+    bool fatal = false;
     for (const auto& [name, start] : plan.services) {
         DWORD before = 0;
         const bool known_before = service_start_type(name.c_str(), before);
-        DWORD error = 0;
-        hx_force_service_start(name.c_str(), start, &error);
-        DWORD measured = 0;
-        bool known = service_start_type(name.c_str(), measured);
-        const DWORD launch_level = launch_protected(name.c_str());
-        switch (classify_service_restore(known, measured, start, error, launch_level)) {
+        const size_t idx = ug_convergence_add(conv, name, ug_item_kind::service);
+        const service_restore_attempt attempt = restore_service_retry(r, name, start);
+        switch (attempt.status) {
         case service_restore::restored:
+            ug_convergence_record(conv, idx, ug_item_result::restored, attempt.attempts);
             r.note(L"service " + name + L": start type " + std::to_wstring(start));
             if (known_before && before != start) {
                 log_intervention(L"re-enable", std::wstring(L"service:") + name);
@@ -1651,8 +1729,9 @@ static op_result apply_allow() {
             break;
         case service_restore::protected_denied:
             // Report the limit instead of failing an otherwise complete restore.
+            ug_convergence_record(conv, idx, ug_item_result::excepted, attempt.attempts);
             r.except(L"exception: service " + name + L" is launch-protected (level " +
-                     std::to_wstring(launch_level) +
+                     std::to_wstring(launch_protected(name.c_str())) +
                      L"); Windows refuses to change its start type even for LocalSystem, so it stays "
                      L"disabled. Its registry Start value is not rewritten behind the SCM. Windows Update "
                      L"works without this repair service; see README \x2014 Known limitations.");
@@ -1660,13 +1739,16 @@ static op_result apply_allow() {
             break;
         case service_restore::refused: {
             wchar_t buf[64];
-            swprintf_s(buf, L" (error %lu)", error);
-            r.fail(L"service " + name + L": restore failed, start type " + std::to_wstring(measured) + buf);
-            log_failure(name.c_str(), error);
+            swprintf_s(buf, L" (error %lu)", attempt.error);
+            blocking_failures.push_back(L"service " + name + L": restore failed, start type " +
+                                        std::to_wstring(attempt.measured) + buf);
+            ug_convergence_record(conv, idx, ug_item_result::refused, attempt.attempts);
+            log_failure(name.c_str(), attempt.error);
             break;
         }
         case service_restore::unverified:
-            r.fail(L"service " + name + L": state could not be verified");
+            blocking_failures.push_back(L"service " + name + L": state could not be verified");
+            ug_convergence_record(conv, idx, ug_item_result::unverified, attempt.attempts);
             break;
         }
     }
@@ -1680,14 +1762,20 @@ static op_result apply_allow() {
     std::vector<std::wstring> cleared;
     for (const auto& decision : task_plan) {
         if (!decision.restore) continue;
-        if (hx_task_set_enabled(decision.name, true)) {
+        const size_t idx = ug_convergence_add(conv, decision.name, ug_item_kind::task);
+        int attempts = 0;
+        if (enable_task_retry(r, decision.name, &attempts)) {
+            ug_convergence_record(conv, idx, ug_item_result::restored, attempts);
             cleared.push_back(decision.name);
             if (decision.ledgered) r.note(L"task enabled (recorded as blocked by the gate): " + decision.name);
             else if (decision.recorded) r.note(L"task enabled: " + decision.name);
             else r.note(L"task enabled (created or renamed after the snapshot): " + decision.name);
             log_intervention(L"re-enable", L"task:" + decision.name);
         } else {
-            r.fail(L"task " + decision.name + L": enable refused");
+            // A task Windows will not let the guard enable is a documented exception,
+            // not a failed transition: the update services are what the gate has to
+            // open, and this task stays visible in the exception list.
+            ug_convergence_record(conv, idx, ug_item_result::refused, attempts);
         }
     }
     // A ledger entry can name a task the enumeration above did not return: the task
@@ -1705,26 +1793,32 @@ static op_result apply_allow() {
             if (!seen) missing.push_back(entry.name);
         }
         if (!missing.empty() && current_tasks.empty()) {
-            r.fail(L"task enumeration returned nothing; the blocked-task ledger could not be verified");
+            fatal = true;
+            blocking_failures.push_back(L"task enumeration returned nothing; the blocked-task ledger could not be verified");
         }
         for (const auto& name : missing) {
             if (current_tasks.empty()) break;
+            const size_t idx = ug_convergence_add(conv, name, ug_item_kind::task);
             if (hx_task_exists(name)) {
-                if (hx_task_set_enabled(name, true)) {
+                int attempts = 0;
+                if (enable_task_retry(r, name, &attempts)) {
+                    ug_convergence_record(conv, idx, ug_item_result::restored, attempts);
                     cleared.push_back(name);
                     r.note(L"task enabled (recorded as blocked by the gate): " + name);
                     log_intervention(L"re-enable", L"task:" + name);
                 } else {
-                    r.fail(L"task " + name + L": enable refused");
+                    ug_convergence_record(conv, idx, ug_item_result::refused, attempts);
                 }
             } else {
+                ug_convergence_record(conv, idx, ug_item_result::restored, 0);
                 cleared.push_back(name);
                 r.note(L"recorded blocked task no longer exists: " + name);
             }
         }
     }
     if (!cleared.empty() && !ledger_forget_many(cleared)) {
-        r.fail(L"the blocked-task ledger could not be updated after the restore");
+        fatal = true;
+        blocking_failures.push_back(L"the blocked-task ledger could not be updated after the restore");
     }
     // Legacy only: a snapshot written before 1.2 may record the two policy values
     // that build wrote, and this restore is the one place they are put back or
@@ -1742,7 +1836,8 @@ static op_result apply_allow() {
                            L" restored");
                     log_intervention(L"restore-policy", std::wstring(L"registry:") + name);
                 } else {
-                    r.fail(std::wstring(L"legacy policy ") + name + L": restore failed");
+                    fatal = true;
+                    blocking_failures.push_back(std::wstring(L"legacy policy ") + name + L": restore failed");
                 }
             } else {
                 const reg_value now = policy_read(name);
@@ -1752,7 +1847,8 @@ static op_result apply_allow() {
                     r.note(std::wstring(L"legacy policy ") + name + L": removed");
                     log_intervention(L"restore-policy", std::wstring(L"registry:") + name);
                 } else {
-                    r.fail(std::wstring(L"legacy policy ") + name + L": could not be removed");
+                    fatal = true;
+                    blocking_failures.push_back(std::wstring(L"legacy policy ") + name + L": could not be removed");
                 }
             }
         };
@@ -1761,25 +1857,59 @@ static op_result apply_allow() {
     }
     hx_start_service(L"wuauserv");
     hx_start_service(L"UsoSvc");
+    // A task that is still disabled after a successful enable did not hold; the
+    // measurement, not the return value, decides the exception list.
     for (const auto& task : hx_enumerate_tasks()) {
         if (task.status != disabled_text) continue;
         for (const auto& decision : task_plan) {
             if (decision.name == task.name && decision.restore) {
-                r.fail(L"task still disabled: " + task.name);
+                ug_convergence_demote(conv, task.name, ug_item_result::unverified);
                 break;
             }
         }
     }
-    if (r.ok) {
-        if (write_mode(gate_mode::allowed, {})) {
+    ug_transition_outcome outcome = ug_convergence_outcome(conv);
+    if (fatal) outcome = ug_transition_outcome::rollback;
+    if (outcome == ug_transition_outcome::rollback) {
+        for (const auto& text : blocking_failures) r.fail(text);
+        if (blocking_failures.empty()) r.fail(L"the restore did not verify after its retries");
+        if (ug_convergence_any_changed(conv)) {
+            // Leaving the machine half-restored is the defect this replaced: the mode
+            // stays blocked, so the guard re-disables on its next pass, but it must be
+            // written now with every item it already opened closed again.
+            r.note(L"the restore changed this machine but could not finish; returning the gate to blocked "
+                   L"so nothing stays half-open");
+            const op_result rollback = apply_block(true);
+            for (const auto& note : rollback.notes) r.note(note);
+            if (!rollback.ok) r.note(L"the rollback block reported a problem; --status shows the measured state");
+            r.summary = std::wstring(L"mode: ") + mode_text(read_mode()) + L" - restore incomplete";
+        } else {
+            r.summary = L"mode unchanged - restore incomplete";
+        }
+        r.note(r.summary);
+        log_line(L"allow incomplete: restore rolled back so no half-open state is left behind");
+    } else {
+        if (outcome == ug_transition_outcome::allowed_with_exceptions) {
+            for (const auto& name : ug_convergence_task_exceptions(conv)) {
+                r.except(L"exception: task " + name + L" stays disabled; Windows refused to enable it after " +
+                         std::to_wstring(UG_RESTORE_ATTEMPTS) +
+                         L" attempts. It is not required for Windows Update to work; --status and the window keep "
+                         L"showing it");
+            }
+            r.summary = L"mode: allowed (documented exceptions)";
+            wchar_t exception_line[160];
+            swprintf_s(exception_line,
+                       L"allow: Windows refused %d task(s) after retries; they stay disabled as documented exceptions",
+                       (int)ug_convergence_task_exceptions(conv).size());
+            log_line(exception_line);
+        } else {
             r.summary = L"mode: allowed";
+        }
+        if (write_mode(gate_mode::allowed, {})) {
             r.note(r.summary);
         } else {
             r.fail(L"state file could not be written");
         }
-    } else {
-        r.summary = L"mode unchanged - restore incomplete";
-        r.note(r.summary);
     }
     refresh_task_counters();
     write_status_file();
@@ -3341,13 +3471,188 @@ static void copy_status(HWND hwnd) {
     CloseClipboard();
 }
 
-static void open_log(HWND hwnd) {
-    std::wstring path = data_path(L"guard.log");
-    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        MessageBoxW(hwnd, L"هنوز هیچ رویدادی در لاگ ثبت نشده است.", L"UpdateGate", MB_OK | MB_ICONINFORMATION);
+// ---------------------------------------------------------------- log viewer
+
+// The viewer reads guard.log itself. 1.2.0 handed the file to ShellExecuteW, and on
+// this machine the .log handler is the packaged Store Notepad, which cannot be
+// activated from an elevated process: Windows showed "Pick an app" while
+// ShellExecuteW still reported success, so the app said nothing. An in-app window
+// has no handler, no elevation boundary and no failure to detect.
+#define UG_LOG_CLASS L"UpdateGateLogWindow"
+#define UG_LOG_BTN_REFRESH 101
+#define UG_LOG_BTN_CLOSE 102
+
+static HWND g_log_hwnd = nullptr;
+static HWND g_log_path = nullptr;
+static HWND g_log_edit = nullptr;
+static HWND g_log_refresh = nullptr;
+static HWND g_log_close = nullptr;
+static HFONT g_log_ui_font = nullptr;
+static HFONT g_log_edit_font = nullptr;
+static ug_log_view g_log_view;
+
+static LRESULT WINAPI log_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+
+static void log_fonts_create(HWND hwnd) {
+    const UINT dpi = GetDpiForWindow(hwnd);
+    auto make = [dpi](const wchar_t* face) {
+        return CreateFontW(-MulDiv(9, (int)dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+                           face);
+    };
+    if (g_log_ui_font) DeleteObject(g_log_ui_font);
+    if (g_log_edit_font) DeleteObject(g_log_edit_font);
+    g_log_ui_font = make(L"Segoe UI");
+    g_log_edit_font = make(L"Consolas");
+    if (g_log_path && g_log_ui_font) SendMessageW(g_log_path, WM_SETFONT, (WPARAM)g_log_ui_font, TRUE);
+    if (g_log_refresh && g_log_ui_font) SendMessageW(g_log_refresh, WM_SETFONT, (WPARAM)g_log_ui_font, TRUE);
+    if (g_log_close && g_log_ui_font) SendMessageW(g_log_close, WM_SETFONT, (WPARAM)g_log_ui_font, TRUE);
+    if (g_log_edit && g_log_edit_font) SendMessageW(g_log_edit, WM_SETFONT, (WPARAM)g_log_edit_font, TRUE);
+}
+
+static void log_layout(HWND hwnd) {
+    if (!g_log_path || !g_log_edit || !g_log_refresh || !g_log_close) return;
+    RECT client = {};
+    GetClientRect(hwnd, &client);
+    const UINT dpi = GetDpiForWindow(hwnd);
+    auto px = [dpi](int logical) { return MulDiv(logical, (int)dpi, 96); };
+    const int pad = px(12);
+    const int header_h = px(38);
+    const int gap = px(8);
+    const int button_w = px(112);
+    const int button_h = px(30);
+    const int btn_y = client.bottom - pad - button_h;
+    MoveWindow(g_log_path, pad, pad, client.right - pad * 2, header_h, TRUE);
+    MoveWindow(g_log_edit, pad, pad + header_h + gap, client.right - pad * 2,
+               btn_y - (pad + header_h + gap) - gap, TRUE);
+    MoveWindow(g_log_refresh, client.right - pad - button_w * 2 - gap, btn_y, button_w, button_h, TRUE);
+    MoveWindow(g_log_close, client.right - pad - button_w, btn_y, button_w, button_h, TRUE);
+}
+
+static void log_sync() {
+    if (!g_log_path || !g_log_edit) return;
+    SetWindowTextW(g_log_path, ug_log_view_header(g_log_view).c_str());
+    std::wstring body = g_log_view.content.body;
+    if (body.empty() && g_log_view.content.state == ug_log_state::loaded) body = L"(لاگ خالی است)";
+    SetWindowTextW(g_log_edit, body.c_str());
+    // The newest lines are at the end, which is what the user opened the window for.
+    const int len = GetWindowTextLengthW(g_log_edit);
+    SendMessageW(g_log_edit, EM_SETSEL, (WPARAM)len, (LPARAM)len);
+    SendMessageW(g_log_edit, EM_SCROLLCARET, 0, 0);
+}
+
+static void log_show(HWND owner) {
+    const std::wstring path = data_path(L"guard.log");
+    if (g_log_hwnd && IsWindow(g_log_hwnd)) {
+        ug_log_view_refresh(g_log_view, path);
+        log_sync();
+        ShowWindow(g_log_hwnd, SW_SHOW);
+        SetForegroundWindow(g_log_hwnd);
         return;
     }
-    ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc = {};
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = log_proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+        wc.hIcon = LoadIconW(wc.hInstance, MAKEINTRESOURCEW(100));
+        wc.lpszClassName = UG_LOG_CLASS;
+        if (!RegisterClassExW(&wc)) return;
+        registered = true;
+    }
+    ug_log_view_open(g_log_view, path);
+    const UINT dpi = GetDpiForWindow(owner);
+    RECT rc = {0, 0, MulDiv(760, (int)dpi, 96), MulDiv(540, (int)dpi, 96)};
+    AdjustWindowRectExForDpi(&rc, WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME, FALSE,
+                             0, dpi);
+    RECT own = {};
+    GetWindowRect(owner, &own);
+    const int w = rc.right - rc.left;
+    const int h = rc.bottom - rc.top;
+    const int x = own.left + ((own.right - own.left) - w) / 2;
+    const int y = own.top + ((own.bottom - own.top) - h) / 2;
+    g_log_hwnd = CreateWindowExW(0, UG_LOG_CLASS, L"UpdateGate - لاگ نگهبان",
+                                 WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME,
+                                 x, y, w, h, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!g_log_hwnd) return;
+    ShowWindow(g_log_hwnd, SW_SHOW);
+    UpdateWindow(g_log_hwnd);
+}
+
+static LRESULT WINAPI log_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        HINSTANCE inst = GetModuleHandleW(nullptr);
+        g_log_path = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX, 0, 0, 0, 0,
+                                     hwnd, nullptr, inst, nullptr);
+        g_log_edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                     WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_READONLY |
+                                         ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_NOHIDESEL,
+                                     0, 0, 0, 0, hwnd, nullptr, inst, nullptr);
+        g_log_refresh = CreateWindowExW(0, L"BUTTON", L"بازخوانی", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0,
+                                        hwnd, (HMENU)(INT_PTR)UG_LOG_BTN_REFRESH, inst, nullptr);
+        g_log_close = CreateWindowExW(0, L"BUTTON", L"بستن", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+                                      (HMENU)(INT_PTR)UG_LOG_BTN_CLOSE, inst, nullptr);
+        log_fonts_create(hwnd);
+        log_layout(hwnd);
+        log_sync();
+        return 0;
+    }
+    case WM_SIZE:
+        log_layout(hwnd);
+        return 0;
+    case WM_GETMINMAXINFO: {
+        auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+        const UINT dpi = GetDpiForWindow(hwnd);
+        mmi->ptMinTrackSize.x = MulDiv(560, (int)dpi, 96);
+        mmi->ptMinTrackSize.y = MulDiv(320, (int)dpi, 96);
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        const RECT* suggested = reinterpret_cast<const RECT*>(lp);
+        SetWindowPos(hwnd, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
+                     suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        log_fonts_create(hwnd);
+        log_layout(hwnd);
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == UG_LOG_BTN_REFRESH) {
+            ug_log_view_refresh(g_log_view, data_path(L"guard.log"));
+            log_sync();
+            return 0;
+        }
+        if (LOWORD(wp) == UG_LOG_BTN_CLOSE) {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        return 0;
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        ug_log_view_close(g_log_view);
+        if (g_log_ui_font) {
+            DeleteObject(g_log_ui_font);
+            g_log_ui_font = nullptr;
+        }
+        if (g_log_edit_font) {
+            DeleteObject(g_log_edit_font);
+            g_log_edit_font = nullptr;
+        }
+        g_log_path = g_log_edit = g_log_refresh = g_log_close = nullptr;
+        g_log_hwnd = nullptr;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void open_log(HWND hwnd) {
+    log_show(hwnd);
 }
 
 // One activation path for the mouse, Tab+Enter and Space.
@@ -3421,7 +3726,7 @@ static void tray_init(HWND hwnd) {
     g_nid.cbSize = sizeof(g_nid);
     g_nid.hWnd = hwnd;
     g_nid.uID = 1;
-    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_STATE;
+    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_STATE | NIF_SHOWTIP;
     g_nid.dwState = 0;
     g_nid.dwStateMask = NIS_HIDDEN;
     g_nid.uCallbackMessage = WM_TRAY_MSG;
@@ -3431,6 +3736,13 @@ static void tray_init(HWND hwnd) {
 
 static bool tray_try_add() {
     g_tray_added = Shell_NotifyIconW(NIM_ADD, &g_nid) != FALSE;
+    if (g_tray_added) {
+        // Version 4 makes the shell report a click as NIN_SELECT / NIN_KEYSELECT and a
+        // right click as WM_CONTEXTMENU. An older shell ignores this and keeps sending
+        // the legacy mouse messages; ug_tray_action_for() accepts both forms.
+        g_nid.uVersion = NOTIFYICON_VERSION_4;
+        Shell_NotifyIconW(NIM_SETVERSION, &g_nid);
+    }
     return g_tray_added;
 }
 
@@ -3453,6 +3765,9 @@ static void tray_remove() {
 
 static void hide_to_tray(HWND hwnd) {
     tray_add(hwnd);
+    // The viewer is owned by this window; leaving it on screen for an app that is
+    // now hidden in the tray would be the only visible thing left of it.
+    if (g_log_hwnd && IsWindow(g_log_hwnd)) DestroyWindow(g_log_hwnd);
     ShowWindow(hwnd, SW_HIDE);
     KillTimer(hwnd, 1);
 }
@@ -3480,6 +3795,9 @@ static void tray_menu(HWND hwnd) {
     SetForegroundWindow(hwnd);
     int cmd = (int)TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
     DestroyMenu(menu);
+    // The documented way to dismiss a tray context menu: without it the next click
+    // can be swallowed by the still-open menu.
+    PostMessageW(hwnd, WM_NULL, 0, 0);
     if (cmd == 1) {
         restore_from_tray(hwnd);
     } else if (cmd == 2) {
@@ -3584,8 +3902,7 @@ static LRESULT WINAPI ui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_TRAY_MSG:
-        if (lp == WM_LBUTTONUP || lp == WM_LBUTTONDBLCLK) restore_from_tray(hwnd);
-        else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) tray_menu(hwnd);
+        ug_tray_dispatch(lp, [hwnd] { restore_from_tray(hwnd); }, [hwnd] { tray_menu(hwnd); });
         return 0;
     case WM_SHOW_APP:
         restore_from_tray(hwnd);

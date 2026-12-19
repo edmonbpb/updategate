@@ -3,6 +3,29 @@
 All notable changes to UpdateGate are documented here. Versions come from
 `version.h`; the format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+Fixes for the three defects the live 1.2.0 verification found. No version bump yet.
+
+### Fixed
+
+- Tray icon: clicking it did nothing. `WM_TRAY_MSG` compared the callback's whole `lParam` against
+  `WM_LBUTTONUP`, while the shell sends the notification in the low word - the live click arrived as
+  `0x00010202` for icon 1 - and a version-4 icon sends `NIN_SELECT` / `NIN_KEYSELECT` /
+  `WM_CONTEXTMENU` instead of mouse messages. The low word is decoded now, the icon is registered
+  with `NOTIFYICON_VERSION_4`, and both forms restore the window on a left click and open the menu on
+  a right click.
+- *Open log* did not open the log: `ShellExecuteW` reported success while Windows showed "Pick an
+  app", because the packaged Store Notepad cannot be activated from an elevated process. The button
+  now opens a read-only in-app viewer with the last 400 lines (up to 128 KiB), the full path, the
+  line count and a *Refresh* button; no external handler is involved.
+- `--allow` was not idempotent under a transient refusal: one refused protected task left the
+  transition partial, mode stayed `blocked`, and the guard re-disabled the services the restore had
+  already changed. Every refused item is now retried three times with a short wait and a progress
+  line; a task that still refuses ends as a named exception in an `allowed` mode, and a service or
+  legacy policy that still fails rolls the whole transition back to `blocked` with the failing item
+  named. The handshake, exit codes and `restore.progress` are unchanged.
+
 ## [1.2.0] - 2026-12-19
 
 Restore correctness, honest transitions, a complete installer, a faster UI and full keyboard access.

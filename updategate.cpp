@@ -1,5 +1,6 @@
 ﻿// language: C++, file: updategate.cpp, target: Windows 10/11 x64, MSVC
 // Two-button Windows Update gate with a resident watchdog service.
+#include "aclcheck.h"
 #include <windows.h>
 #include <windowsx.h>
 #include <shlobj.h>
@@ -43,8 +44,11 @@ static bool ensure_data_dir() {
         if (FAILED(SHGetFolderPathW(nullptr, CSIDL_COMMON_APPDATA, nullptr, 0, buf))) return false;
         g_data_dir = std::wstring(buf) + L"\\UpdateGate";
     }
-    if (!CreateDirectoryW(g_data_dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
-    return true;
+    // Created with an explicit SYSTEM/Administrators-only DACL, and verified (and
+    // rebuilt) on every start: the SYSTEM service trusts state.ini, snapshot.ini
+    // and status.ini, which is exactly what a standard user could write when the
+    // folder was left with the inherited ProgramData ACL.
+    return ug_secure_data_dir(g_data_dir);
 }
 
 static std::wstring read_text(const std::wstring& path) {
@@ -276,7 +280,14 @@ static bool set_service_start(const wchar_t* name, DWORD start_type, DWORD* erro
 }
 
 
+// Puts a service into the requested start type and verifies the result through the
+// SCM. Names come from snapshot.ini when a snapshot is restored, so they are
+// filtered before they reach the SCM.
 static bool force_service_start(const wchar_t* name, DWORD start, DWORD* error = nullptr) {
+    if (!ug_is_safe_service_name(name)) {
+        if (error) *error = ERROR_INVALID_NAME;
+        return false;
+    }
     if (!set_service_start(name, start, error)) return false;
     DWORD actual = 0;
     if (!service_start_type(name, actual)) {
@@ -291,6 +302,7 @@ static bool force_service_start(const wchar_t* name, DWORD start, DWORD* error =
 }
 
 static bool start_service(const wchar_t* name) {
+    if (!ug_is_safe_service_name(name)) return false;
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) return false;
     SC_HANDLE svc = OpenServiceW(scm, name, SERVICE_START);
@@ -359,7 +371,11 @@ static std::vector<task_info> enumerate_update_tasks() {
     return tasks;
 }
 
+// Names restored from snapshot.ini are passed to schtasks.exe as SYSTEM, so only
+// the exact task paths Windows Update uses are accepted (no quotes, no %variables%,
+// no ".." components, no trailing backslash).
 static bool task_set_enabled(const std::wstring& name, bool enabled) {
+    if (!ug_is_safe_task_name(name.c_str())) return false;
     std::wstring cmd = L"schtasks.exe /change /tn \"" + name + L"\" " +
                        (enabled ? L"/enable" : L"/disable");
     std::string raw;
@@ -996,6 +1012,21 @@ static bool set_service_recovery(SC_HANDLE svc) {
 
 static op_result guard_install() {
     op_result r;
+    std::wstring dir = g_exe_path;
+    const size_t slash = dir.find_last_of(L'\\');
+    if (slash == std::wstring::npos) dir.clear(); else dir.resize(slash);
+    const ug_path_verdict verdict = ug_review_install_path(dir);
+    if (verdict != UG_PATH_OK) {
+        // A LocalSystem service must not run a binary a standard user can replace.
+        log_line(verdict == UG_PATH_USER_WRITABLE
+                     ? L"guard service refused: the executable is in a folder standard users can write to"
+                     : L"guard service refused: the executable path could not be verified as administrator-only");
+        r.fail(verdict == UG_PATH_USER_WRITABLE
+                   ? L"guard service: refused, UpdateGate.exe is in a folder standard users can write to"
+                   : L"guard service: refused, the executable path is not administrator-only");
+        r.summary = L"guard service: install failed";
+        return r;
+    }
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
     if (!scm) {
         DWORD error = GetLastError();

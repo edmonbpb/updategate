@@ -3,6 +3,7 @@
 #include "aclcheck.h"
 #include "restore_handshake.h"
 #include "servicecfg.h"
+#include "confirm.h"
 #include <windows.h>
 #include <windowsx.h>
 #include <shlobj.h>
@@ -1771,7 +1772,7 @@ static geometry layout(float w) {
     return geo;
 }
 
-static void draw(Graphics& g, float w, const model& m, int hover) {
+static void draw(Graphics& g, float w, const model& m, int hover, ug_confirm_action confirm) {
     g.Clear(k_bg);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
@@ -1808,8 +1809,12 @@ static void draw(Graphics& g, float w, const model& m, int hover) {
         label(g, text, RectF(r.X, r.Y + S(14), r.Width, S(30)), 15, Color(255, 255, 255), true, true,
               StringAlignmentCenter);
     };
-    button(geo.block, L"غیرفعال کردن آپدیت‌ها", k_red, 1);
-    button(geo.allow, L"فعال کردن آپدیت‌ها", k_green, 2);
+    const bool confirming = confirm != ug_confirm_action::none;
+    std::wstring block_text = confirm == ug_confirm_action::block ? ug_confirm_armed_label(confirm)
+                                                                  : std::wstring(L"غیرفعال کردن آپدیت‌ها");
+    std::wstring allow_text = confirming ? std::wstring(L"لغو") : std::wstring(L"فعال کردن آپدیت‌ها");
+    button(geo.block, block_text, k_red, 1);
+    button(geo.allow, allow_text, confirming ? k_card_alt : k_green, 2);
 
     RectF list = R(pad, 270, card_w, 128);
     fill_round(g, list, 12 * g_scale, k_card, k_border);
@@ -1853,9 +1858,10 @@ static void draw(Graphics& g, float w, const model& m, int hover) {
 
     RectF guard_btn = R(geo.install.X, geo.install.Y, geo.install.Width, geo.install.Height);
     fill_round(g, guard_btn, 8 * g_scale, hover == 6 ? k_card_alt : k_bg, k_border);
-    label(g, m.guard_installed ? L"حذف سرویس نگهبان" : L"نصب سرویس نگهبان",
-          RectF(guard_btn.X, guard_btn.Y + S(6), guard_btn.Width, S(18)), 11, k_sub, false, true,
-          StringAlignmentCenter);
+    std::wstring guard_text = m.guard_installed ? std::wstring(L"حذف سرویس نگهبان") : std::wstring(L"نصب سرویس نگهبان");
+    if (confirm == ug_confirm_action::guard_remove) guard_text = ug_confirm_armed_label(confirm);
+    label(g, guard_text, RectF(guard_btn.X, guard_btn.Y + S(6), guard_btn.Width, S(18)), 11,
+          confirm == ug_confirm_action::guard_remove ? k_amber : k_sub, false, true, StringAlignmentCenter);
     dot(g, pad + 210, 430, 5, m.guard_running ? k_green : k_dim);
     label(g, m.guard_running ? L"نگهبان فعال است و قفل را نگه می‌دارد"
                              : (m.guard_installed ? L"نگهبان نصب است ولی اجرا نمی‌شود" : L"نگهبان نصب نیست"),
@@ -1868,22 +1874,32 @@ static void draw(Graphics& g, float w, const model& m, int hover) {
 
     RectF notes_card = R(pad, 504, card_w, 96);
     fill_round(g, notes_card, 10 * g_scale, k_card, k_border);
-    bool failed = m.has_result && !m.last_ok;
-    const wchar_t* notes_title = failed ? L"نتیجه‌ی آخرین عملیات: ناقص" :
-                                 m.has_result ? L"نتیجه‌ی آخرین عملیات: موفق" :
-                                 m.mode == gate_mode::partial ? L"دلیل وضعیت ناقص" : L"گزارش وضعیت";
-    Color title_color = failed ? k_red : (!m.has_result && m.mode == gate_mode::partial) ? k_amber : k_sub;
-    label(g, notes_title, R(pad + 16, 512, card_w - 32, 18), 11, title_color, true, true, StringAlignmentFar);
-    int shown = (int)m.notes.size();
-    if (shown > 4) shown = 4;
-    for (int i = 0; i < shown; i++) {
-        std::wstring line = m.notes[i];
-        if (line.size() > 108) line = line.substr(0, 105) + L"...";
-        label(g, line, R(pad + 16, 532.0f + (float)i * 17.0f, card_w - 32, 16), 10.5f, k_dim_a, false, false);
-    }
-    if (shown == 0) {
-        label(g, L"خطا یا هشداری ثبت نشده است.", R(pad + 16, 532, card_w - 32, 16), 10.5f, k_dim_a, false, true,
+    if (confirming) {
+        // A confirmation, not a dialog: the consequences and the way back take over
+        // the notes card, the armed button says what its second click does, and the
+        // green button becomes the cancel.
+        label(g, ug_confirm_title(confirm), R(pad + 16, 512, card_w - 32, 18), 11, k_amber, true, true,
               StringAlignmentFar);
+        label(g, ug_confirm_body(confirm) + L"\n" + ug_confirm_undo(confirm),
+              R(pad + 16, 532, card_w - 32, 62), 10.5f, k_text, false, true, StringAlignmentFar);
+    } else {
+        bool failed = m.has_result && !m.last_ok;
+        const wchar_t* notes_title = failed ? L"نتیجه‌ی آخرین عملیات: ناقص" :
+                                     m.has_result ? L"نتیجه‌ی آخرین عملیات: موفق" :
+                                     m.mode == gate_mode::partial ? L"دلیل وضعیت ناقص" : L"گزارش وضعیت";
+        Color title_color = failed ? k_red : (!m.has_result && m.mode == gate_mode::partial) ? k_amber : k_sub;
+        label(g, notes_title, R(pad + 16, 512, card_w - 32, 18), 11, title_color, true, true, StringAlignmentFar);
+        int shown = (int)m.notes.size();
+        if (shown > 4) shown = 4;
+        for (int i = 0; i < shown; i++) {
+            std::wstring line = m.notes[i];
+            if (line.size() > 108) line = line.substr(0, 105) + L"...";
+            label(g, line, R(pad + 16, 532.0f + (float)i * 17.0f, card_w - 32, 16), 10.5f, k_dim_a, false, false);
+        }
+        if (shown == 0) {
+            label(g, L"خطا یا هشداری ثبت نشده است.", R(pad + 16, 532, card_w - 32, 16), 10.5f, k_dim_a, false, true,
+                  StringAlignmentFar);
+        }
     }
 }
 
@@ -1902,6 +1918,8 @@ static int hit_test(const geometry& geo, float x, float y) {
 static ui::model g_model;
 static int g_hover = 0;
 static std::wstring g_sig;
+// Destructive clicks are armed here first; see confirm.h for the transitions.
+static ug_confirmer g_confirmer;
 
 static void record_result(const op_result& r) {
     g_model.has_result = true;
@@ -2004,9 +2022,11 @@ static LRESULT WINAPI ui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_sig = ui::signature(g_model);
         return 0;
     case WM_TIMER: {
+        // The confirmation expires on its own even if the state never changes.
+        const bool expired = g_confirmer.expired(static_cast<long long>(GetTickCount64()));
         ui::read_model(g_model);
         std::wstring sig = ui::signature(g_model);
-        if (sig != g_sig) {
+        if (sig != g_sig || expired) {
             g_sig = sig;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
@@ -2020,7 +2040,7 @@ static LRESULT WINAPI ui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RECT client = {};
         GetClientRect(hwnd, &client);
         Graphics g(dc);
-        ui::draw(g, (float)client.right / g_scale, g_model, g_hover);
+        ui::draw(g, (float)client.right / g_scale, g_model, g_hover, g_confirmer.armed);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -2034,6 +2054,18 @@ static LRESULT WINAPI ui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_LBUTTONUP: {
         int id = hit_test_at(hwnd, lp);
+        // The red button and the guard's remove button change the whole machine, so
+        // they are armed first: one click shows the consequences and the way back,
+        // the second runs it. The green button is the cancel while anything is armed,
+        // and any other click only cancels. The CLI keeps its single-step behaviour.
+        const ug_confirm_action action = id == 1 ? ug_confirm_action::block
+                                          : (id == 6 && g_model.guard_installed) ? ug_confirm_action::guard_remove
+                                                                                 : ug_confirm_action::none;
+        const ug_confirm_event event = g_confirmer.click(action, static_cast<long long>(GetTickCount64()));
+        if (event == ug_confirm_event::armed || event == ug_confirm_event::disarmed) {
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         if (id == 1 || id == 2) {
             op_result r;
             gate_op(id == 2, r);

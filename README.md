@@ -3,26 +3,39 @@
 A small native Windows app that turns Windows Update on and off with a single click, and keeps the
 decision enforced in the background with a resident service.
 
-No background bloat, no telemetry, no third-party runtime: a single C++ `.exe` (≈250 KB) plus a
-single-file installer (≈460 KB) that carries the app, the icon and the uninstaller inside it.
+No telemetry and no third-party runtime: one C++ `.exe` (299 KiB as built here) plus a single-file
+installer (532 KiB) that carries the app, the icon and the uninstaller inside it. The app requests
+administrator rights on every launch and keeps a small elevated tray process while it is open; the
+resident guard service exists only if you install it.
 
 ![UpdateGate window](docs/ui.png)
 
 ## What it does
 
 * **One click to block.** Disables the Windows Update service (`wuauserv`), the Update Orchestrator
-  (`UsoSvc`), the Windows Update Medic service (`WaaSMedicSvc`) and every `UpdateOrchestrator`
-  scheduled task — 27 of them on a stock Windows 11 install.
-* **One click to allow.** Restores the exact configuration that was saved the first time you blocked
-  anything (start types, service states and task states), so nothing is guessed on the way back.
-* **Guard service.** `UpdateGateGuard` runs as a `LocalSystem` auto-start service. It re-checks the
-  machine every few seconds and re-disables anything Windows quietly turns back on, including while
-  nobody is logged in. Closing the window does not stop it.
-* **Live status.** The window shows the current mode and the state of the three services, the number
-  of disabled tasks, and the last event, refreshed from disk — so idle CPU stays at zero.
-* **Installer wizard.** Five real steps: welcome → install folder → options → progress → finish.
-  Start Menu shortcut, Programs and Features entry, custom folder, and a clean uninstall that
-  re-enables Windows Update before removing files.
+  (`UsoSvc`) and the Windows Update Medic service (`WaaSMedicSvc`), then disables every tracked
+  scheduled task under `\Microsoft\Windows\UpdateOrchestrator\`, `\Microsoft\Windows\WindowsUpdate\`,
+  `\Microsoft\Windows\WaaSMedic\` and `\Microsoft\Windows\InstallService\`.
+* **One click to allow.** Restores the service start types, task states and the two Windows Update
+  policy values recorded in `snapshot.ini` on the first block, then verifies each one. When
+  `snapshot.ini` is missing or corrupt it restores `snapshot.bak`; when neither is usable it falls
+  back to the Windows defaults (`wuauserv=3`, `UsoSvc=2`, `WaaSMedicSvc=3`, both policy values
+  removed) and says so (see *Known limitations*).
+* **Guard service.** `UpdateGateGuard` runs as a `LocalSystem` auto-start service. It checks the
+  three services every 30 seconds and the full task list every 5 minutes, and re-disables anything
+  Windows quietly turns back on, including while nobody is logged in. Closing the window does not
+  stop it.
+* **Live status.** The window refreshes every 2 seconds and derives what it shows from measured
+  state — `blocked`, `partial` (some service or task could not be verified) or `allowed` — instead
+  of trusting `state.ini`. Each refresh opens the service manager six times (start type and state for
+  each of the three services) and reads `guard.log`; the task counters come from `status.ini`. Idle
+  CPU is low but not zero: while blocked, the guard re-checks the services and policies every 30
+  seconds and runs one full `schtasks /query` per 5-minute cycle (one full query took 2.6 s on the
+  machine we measured). `status.ini` is rewritten only when its contents change.
+* **Installer wizard.** Five pages: welcome → install folder → options → progress → finish. Start
+  Menu shortcut, Programs and Features entry, custom folder, and an uninstall that re-enables
+  Windows Update before removing files. The wizard's own counter reads "step x of 3", and Cancel
+  does not stop the install page.
 * **Stays in the background.** The title-bar close button hides the window to the notification area
   instead of quitting; the tray menu restores it or exits for real.
 
@@ -30,14 +43,27 @@ single-file installer (≈460 KB) that carries the app, the icon and the uninsta
 
 * Windows 10 or Windows 11, x64.
 * Administrator rights — the app manifest requests elevation, so Windows shows a UAC prompt on every
-  launch. This is required to change service and task state.
+  launch. This is required to change service and task state. `--status` also runs unelevated, but
+  then it cannot see the protected Update Orchestrator tasks and undercounts them.
 * To build: MSVC (Visual Studio 2022 or the Build Tools) with the standard `vcvars64.bat`.
 
 ## Install
 
-Download `UpdateGateSetup.exe` from the [releases page](https://github.com/edmonbpb/updategate/releases)
-and run it. The wizard installs to `C:\Program Files\UpdateGate` by default, registers the guard
-service and adds a Start Menu shortcut.
+Download `UpdateGateSetup.exe` and `SHA256SUMS` from the
+[releases page](https://github.com/edmonbpb/updategate/releases) and run the installer. The wizard
+installs to `C:\Program Files\UpdateGate` by default, registers the guard service and adds a Start
+Menu shortcut.
+
+The binaries are not code-signed, so SmartScreen and UAC report "Unknown publisher". Verify the
+download before running it:
+
+```powershell
+Get-FileHash .\UpdateGateSetup.exe -Algorithm SHA256
+```
+
+Compare the result with the line in `SHA256SUMS`, or run `sha256sum -c SHA256SUMS` in the folder
+where you downloaded the release assets. The Add/Remove Programs entry takes its version from the
+same `version.h` as the executables; there is no separate version string to drift.
 
 To remove it, run the installer again (it offers *Uninstall* when the app is already present) or use
 *Apps & features* in Windows settings.
@@ -48,11 +74,13 @@ Two buttons do the work:
 
 | Button | Effect |
 | --- | --- |
-| Disable updates (red) | Saves a snapshot of the current configuration, then disables the services, the Medic service and all Update Orchestrator tasks. |
-| Enable updates (green) | Restores the snapshot, so Windows Update runs exactly as it did before. |
+| Disable updates (red) | Saves a snapshot of the current configuration if no valid one exists, then disables the services, the Medic service and all tracked tasks and reports whatever it could not verify. |
+| Enable updates (green) | Restores the snapshot (or `snapshot.bak`, or the Windows defaults when neither is usable) and only counts as success when every service, task and policy was verified. |
 
 The guard button installs or removes the background service; the status line below it shows whether
-the guard is installed and running.
+the guard is installed and running. The card under the buttons shows the notes of the last operation
+and, while the mode is *partial*, the reasons the gate is incomplete; the CLI prints the same notes
+and exits non-zero when an operation did not verify.
 
 ### Closing the window
 
@@ -72,6 +100,10 @@ UpdateGate.exe --remove-guard    stop and delete the guard service
 UpdateGate.exe --svc             run as the service entry point (used by the guard)
 ```
 
+The state-changing commands need an elevated prompt. `--status` works unelevated, but it only sees
+the tasks the current user may read, so treat a low count as incomplete rather than as proof that
+nothing is disabled. Counts are unique task names, not `schtasks` rows.
+
 The installer accepts `--install` and `--uninstall` for silent, windowless operation.
 
 ## Build
@@ -81,20 +113,51 @@ build.bat          :: compiles UpdateGate.exe (needs the MSVC environment)
 build_setup.bat    :: compiles UpdateGateSetup.exe, embedding the app + icons + README
 ```
 
-Both scripts call `vs_env.bat` first, which finds the MSVC toolchain through `vswhere` (Visual Studio
-2022 / Build Tools) and falls back to the usual install paths. `icon.ps1` and `tray_icon.ps1`
-regenerate `app.ico` / `tray.ico` (PowerShell + System.Drawing, multi-size, no external tools).
+Both scripts call `vs_env.bat` first, which finds the MSVC toolchain through `vswhere` (Visual
+Studio 2022 / Build Tools) and falls back to the usual install paths. The compiler runs with
+`/W4 /WX`; the `/wd` suppressions kept for the legacy UI code (unused parameters, locals and static
+functions, plus int→float conversions) are listed in the two batch files, so any other warning
+fails the build. The current tree compiles with zero warnings even without them. `version.h` is the only version source: it drives the
+`VERSIONINFO` resource in both executables, the Add/Remove Programs `DisplayVersion`, and the
+wizard's version line.
 
-GitHub Actions builds the installer on every push and uploads it as an artifact.
+`icon.ps1` and `tray_icon.ps1` regenerate `app.ico` / `tray.ico` (PowerShell + System.Drawing,
+multi-size, no external tools). Both scripts currently write to a hard-coded
+`C:\Users\edmon\.capy\work\updategate` path — edit `$base`, `$png` and `$ico` before running them
+elsewhere.
+
+GitHub Actions builds and smoke-tests the CLI on every push and pull request, then publishes both
+executables and `SHA256SUMS` as artifacts; the workflow has `contents: read` and every action is
+pinned to a commit SHA. Pushing a `v*` tag runs the release workflow, which checks the tag against
+`version.h`, rebuilds, and attaches `UpdateGate.exe`, `UpdateGateSetup.exe` and `SHA256SUMS` to the
+GitHub release.
+
+## What this actually changes
+
+| Area | Change on block | Restored from snapshot |
+| --- | --- | --- |
+| `wuauserv`, `UsoSvc`, `WaaSMedicSvc` | Stopped, start type set to Disabled through the service manager and verified with `QueryServiceConfigW` | Yes — original start type, verified the same way |
+| Tasks under `\Microsoft\Windows\UpdateOrchestrator\`, `\Microsoft\Windows\WindowsUpdate\`, `\Microsoft\Windows\WaaSMedic\`, `\Microsoft\Windows\InstallService\` | `schtasks /change /disable`, once per unique task name | Yes — tasks recorded as enabled are re-enabled |
+| `HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU` — `NoAutoUpdate`, `AUOptions` | Set to `1` | Yes — original value, or deleted if it was absent |
+| `UpdateGateGuard` service | Started if installed; not installed by default | Left running until the guard button removes it |
+| `C:\ProgramData\UpdateGate` | `state.ini`, `status.ini`, `snapshot.ini` / `snapshot.bak` and `guard.log` updated; the folder is locked to SYSTEM and Administrators (Users read-only) | — |
 
 ## How it works
 
-* `state.ini` keeps the current mode (`blocked` / `allowed`).
-* `snapshot.ini` keeps the original service start types and task states, written on the first block.
-* `status.ini` is published by the app so the window can show state without re-querying services on
-  every repaint; the guard and the CLI write it too.
+* `state.ini` keeps the requested mode (`blocked` / `partial` / `allowed`) plus the reasons for a
+  partial block.
+* `snapshot.ini` keeps the original service start types, task states and policy values, written on
+  the first block; `snapshot.bak` keeps the last known-good copy, and an incomplete snapshot is
+  rejected instead of trusted.
+* `status.ini` is published by the app, the guard and the CLI so the window can show task counters
+  without re-enumerating tasks on every repaint; it is rewritten only when it changes.
 * `guard.log` is a small human-readable event log, shown as the last-event line in the window.
 * All state lives in `C:\ProgramData\UpdateGate`.
+
+The blocking policy layer does not do much on Windows 10/11: `C:\Windows\PolicyDefinitions\WindowsUpdate.admx`
+marks `NoAutoUpdate` as supported on Windows XP only, and `AUOptions` accepts only `2`, `3`, `4`, `5`
+and `7`, so the `1` written by the app is not a valid option. The effective block is the disabled
+services and scheduled tasks.
 
 The guard runs the same executable with `--svc`, registered as:
 
@@ -102,20 +165,49 @@ The guard runs the same executable with `--svc`, registered as:
 "C:\Program Files\UpdateGate\UpdateGate.exe" --svc
 ```
 
+## Known limitations
+
+* **A lost snapshot restores defaults, not your values.** Without `snapshot.ini` and
+  `snapshot.bak`, *Enable updates* falls back to the Windows defaults rather than to the
+  configuration the machine had before the first block, and says so. Uninstalling removes the state
+  folder and the snapshot with it.
+* **Counts are unique task names.** `schtasks /query` returns one row per trigger; the app folds
+  those rows into one entry per task name so the counters do not inflate (the machine we measured has
+  267 `schtasks` rows for 193 tasks in total).
+* **Idle is not zero.** While blocked, the guard re-checks services and policies every 30 seconds and
+  runs one full task enumeration every 5 minutes. CPU use is low, but there is periodic disk and
+  process activity.
+* **Unelevated `--status` undercounts.** It cannot read the protected Update Orchestrator tasks, so a
+  low task count means "incomplete", not "nothing is disabled".
+* **A partial block is reported as partial.** When a service or task refuses the change, the app
+  keeps the gate but reports `partial` with the reasons and exits non-zero from the CLI instead of
+  claiming a block.
+* **Blocking also affects Microsoft Store app updates and Windows Defender definition updates**,
+  because they use the same services.
+* **No code signature.** SmartScreen and UAC show "Unknown publisher"; verify downloads with
+  `SHA256SUMS`.
+* **Installer text.** The step counter reads "step x of 3" for a five-page wizard, and Cancel does
+  not interrupt the install page.
+
 ## Project layout
 
 | File | Purpose |
 | --- | --- |
 | `updategate.cpp` | The app: service and task control, snapshot/restore, guard loop, CLI, GDI+ UI, tray. |
 | `setup.cpp` | The installer wizard: install/uninstall, service registration, shortcut, ARP entry. |
-| `resource.rc` / `setup.rc` | Icons, manifest and the installer payload (app, icon, README, itself). |
+| `resource.rc` / `setup.rc` | Icons, manifest, `VERSIONINFO` resources and the installer payload (app, icon, README). |
+| `version.h` | The single version source for the resources, the installer and the ARP entry. |
 | `build.bat` / `build_setup.bat` | One-shot MSVC builds (no project files needed). |
 | `icon.ps1` / `tray_icon.ps1` | Regenerate the multi-size icons from code. |
+| `.github/workflows/build.yml` | CI: build, `/W4 /WX` gate, CLI smoke test, SHA-256 artifact. |
+| `.github/workflows/release.yml` | Tag releases with `SHA256SUMS` attached. |
+| `CHANGELOG.md` / `SECURITY.md` | Release history and vulnerability reporting. |
 
 ## Notes
 
 * UpdateGate changes system services and scheduled tasks. Read the code before running it on a
-  production machine; the uninstall path restores the snapshot and re-enables Windows Update first.
+  production machine; the uninstall path restores updates first, verifies that `wuauserv` is no
+  longer disabled, and only then deletes files, subject to the limitations above.
 * No network access, no telemetry, no external dependencies.
 * Windows may put a newly registered tray icon into the *hidden icons* (^) overflow; drag it out once
   if you want it permanently visible.

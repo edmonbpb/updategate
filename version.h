@@ -5,7 +5,7 @@
 
 #define APP_VER_MAJOR 1
 #define APP_VER_MINOR 1
-#define APP_VER_PATCH 0
+#define APP_VER_PATCH 1
 
 #define APP_VER_STR_(x) #x
 #define APP_VER_STR(x) APP_VER_STR_(x)

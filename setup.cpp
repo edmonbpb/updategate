@@ -2,6 +2,9 @@
 // UpdateGate installer: embeds the app, installs service + shortcut + uninstall entry.
 #include "aclcheck.h"
 #include "servicecfg.h"
+#include "arp.h"
+#include "confirm.h"
+#include "setup_flow.h"
 #include <windows.h>
 #include <shellapi.h>
 #include <windowsx.h>
@@ -14,6 +17,7 @@
 #include <string>
 #include <vector>
 #include <functional>
+#include <atomic>
 #include <cstdio>
 #include "version.h"
 
@@ -310,28 +314,42 @@ static DWORD service_process_id() {
     return pid;
 }
 
-static bool write_uninstall_entry() {
-    HKEY key = nullptr;
-    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, k_uninstall_key, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+// The Add/Remove Programs entry for the install that just happened. Everything is
+// measured from the files on disk and read back afterwards; see arp.h for the
+// 1.1.x defects this replaces. Returns false with a Persian line in `log` when the
+// entry is not exactly what was intended.
+static bool write_uninstall_entry(std::wstring& log) {
+    const std::wstring uninstaller = g_install_dir + L"\\Uninstall.exe";
+    ug_arp_values v;
+    v.display_name = L"UpdateGate";
+    v.publisher = L"UpdateGate";
+    v.version = app_version();
+    v.version_major = APP_VER_MAJOR;
+    v.version_minor = APP_VER_MINOR;
+    v.install_location = g_install_dir;
+    v.display_icon = app_path() + L",0";
+    v.install_date = ug_arp_date_now();
+    ug_arp_estimated_kb({app_path(), g_install_dir + L"\\app.ico", g_install_dir + L"\\README.txt", uninstaller},
+                        v.estimated_kb);
+    if (GetFileAttributesW(uninstaller.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        v.uninstall_string = L"\"" + uninstaller + L"\" --uninstall";
+    } else {
+        // The uninstaller is a copy of this image; when that copy failed there is
+        // nothing to run, so the entry must not name a file that does not exist.
+        setup_log(L"arp: Uninstall.exe is missing, so the entry carries no remove command");
+    }
+    std::wstring why;
+    if (!ug_arp_write(HKEY_LOCAL_MACHINE, k_uninstall_key, v, &why)) {
+        setup_log(L"write uninstall entry failed");
+        log += L"ثبت برنامه در فهرست «برنامه‌ها و ویژگی‌ها» ناموفق بود: " + why + L"\r\n";
         return false;
-    std::wstring uninstaller = g_install_dir + L"\\Uninstall.exe";
-    std::wstring icon = app_path() + L",0";
-    auto set = [&](const wchar_t* name, const std::wstring& value, DWORD type = REG_SZ) {
-        return RegSetValueExW(key, name, 0, type, reinterpret_cast<const BYTE*>(value.c_str()),
-                              (DWORD)((value.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
-    };
-    bool ok = set(L"DisplayName", L"UpdateGate");
-    ok = set(L"Publisher", L"UpdateGate") && ok;
-    ok = set(L"DisplayVersion", app_version()) && ok;
-    ok = set(L"DisplayIcon", icon) && ok;
-    ok = set(L"InstallLocation", g_install_dir) && ok;
-    ok = set(L"UninstallString", L"\"" + uninstaller + L"\" --uninstall") && ok;
-    ok = set(L"QuietUninstallString", L"\"" + uninstaller + L"\" --uninstall") && ok;
-    ok = set(L"NoModify", L"1", REG_DWORD) && ok;
-    ok = set(L"NoRepair", L"1", REG_DWORD) && ok;
-    RegCloseKey(key);
-    if (!ok) setup_log(L"write uninstall entry failed");
-    return ok;
+    }
+    if (!ug_arp_verify(HKEY_LOCAL_MACHINE, k_uninstall_key, v, &why)) {
+        setup_log(L"verify uninstall entry failed");
+        log += L"فهرست «برنامه‌ها و ویژگی‌ها» بازخوانی و تأیید نشد: " + why + L"\r\n";
+        return false;
+    }
+    return true;
 }
 
 static void remove_uninstall_entry() {
@@ -343,11 +361,22 @@ static bool state_file_present(const wchar_t* leaf) {
     return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
-static bool restore_updates(std::wstring& log) {
-    if (!state_file_present(L"state.ini") && !state_file_present(L"snapshot.ini") &&
-        !state_file_present(L"snapshot.bak") && !updates_gated()) {
+// Frees updates before the files that can undo the lock are deleted. Fills the
+// verdict with what was actually observed (the --allow exit code and the SCM start
+// type of wuauserv), and publishes a creeping percentage while the child runs so
+// the window can show a restore that takes a minute instead of freezing on it.
+static const DWORD k_restore_timeout_ms = 120000;
+
+static bool restore_updates(std::wstring& log, ug_restore_verdict& verdict,
+                            const std::function<void(int)>& progress) {
+    verdict = ug_restore_verdict();
+    const bool needed = state_file_present(L"state.ini") || state_file_present(L"snapshot.ini") ||
+                        state_file_present(L"snapshot.bak") || updates_gated();
+    if (!needed) {
+        verdict.wuauserv_ok = query_service_start(L"wuauserv", verdict.wuauserv_start);
         return true;
     }
+    verdict.attempted = true;
     std::wstring cmd = L"\"" + app_path() + L"\" --allow";
     STARTUPINFOW si = {sizeof(si)};
     PROCESS_INFORMATION pi = {};
@@ -359,19 +388,34 @@ static bool restore_updates(std::wstring& log) {
         log += L"اجرای مسیر آزادسازی آپدیت‌ها ناموفق بود.\r\n";
         return false;
     }
-    DWORD wait = WaitForSingleObject(pi.hProcess, 120000);
+    // The handshake budget is 30 s and a full restore has been measured at over a
+    // minute, so wait in slices: the window stays responsive and the progress bar
+    // keeps moving instead of jumping from 5% to 40% when the child exits.
+    DWORD wait = WAIT_TIMEOUT;
+    DWORD waited = 0;
+    while (waited < k_restore_timeout_ms) {
+        wait = WaitForSingleObject(pi.hProcess, 1000);
+        if (wait != WAIT_TIMEOUT) break;
+        waited += 1000;
+        if (progress) {
+            int pct = 8 + static_cast<int>(waited / 4000);
+            if (pct > 35) pct = 35;
+            progress(pct);
+        }
+    }
     DWORD code = 1;
     if (wait == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
     else TerminateProcess(pi.hProcess, 1);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
+    verdict.allow_exit = code;
+    verdict.wuauserv_ok = query_service_start(L"wuauserv", verdict.wuauserv_start);
     if (wait != WAIT_OBJECT_0 || code != 0) {
         setup_log(L"restore: --allow reported failure");
         log += L"آزادسازی آپدیت‌ها ناموفق بود؛ فایل‌ها حذف نشدند تا بتوانید خطا را بررسی کنید.\r\n";
         return false;
     }
-    DWORD start = 0;
-    if (!query_service_start(L"wuauserv", start) || start == SERVICE_DISABLED) {
+    if (!verdict.wuauserv_ok || verdict.wuauserv_start == SERVICE_DISABLED) {
         setup_log(L"restore: wuauserv is still disabled");
         log += L"سرویس Windows Update هنوز غیرفعال است؛ برای جلوگیری از قفل‌شدن دائمی، فایل‌ها حذف نشدند.\r\n";
         return false;
@@ -405,11 +449,35 @@ static void kill_running_app() {
     CloseHandle(snap);
 }
 
+// Runs the install steps. `progress` is called at every step boundary (the window
+// posts it to the UI thread), `cancelled_by_user` is polled at the same boundaries,
+// and `cancelled` comes back true when a request was honoured. Nothing here touches
+// the window: it runs on the worker thread, which is what keeps the installer
+// responsive and makes Cancel possible at all.
 static bool do_install_steps(bool want_service, bool want_shortcut,
-                             const std::function<void(int, const std::wstring&)>& step, std::wstring& log) {
-    auto report = [&](int p, const wchar_t* t) { if (step) step(p, t); };
+                             const std::function<void(ug_install_step)>& progress,
+                             const std::function<bool()>& cancelled_by_user, std::wstring& log, bool& cancelled) {
+    cancelled = false;
+    bool created_dir = false;
+    auto abort_if_cancelled = [&]() {
+        // Only reaches here before write_files, so the install folder holds nothing
+        // this run wrote; removing it leaves the machine as it was.
+        if (created_dir) RemoveDirectoryW(g_install_dir.c_str());
+        log += L"نصب لغو شد؛ هیچ تغییری روی سیستم اعمال نشد.\r\n";
+        setup_log(L"install: cancelled at a step boundary");
+        return false;
+    };
+    auto boundary = [&](ug_install_step step) {
+        if (progress) progress(step);
+        if (ug_install_cancel_safe(step) && cancelled_by_user && cancelled_by_user()) {
+            cancelled = true;
+            return false;
+        }
+        return true;
+    };
+
     setup_log(L"install: begin");
-    report(3, L"بررسی امنیت مسیر نصب");
+    if (!boundary(ug_install_step::path)) return abort_if_cancelled();
     {
         std::wstring why;
         if (!install_path_secure(g_install_dir, why)) {
@@ -418,19 +486,20 @@ static bool do_install_steps(bool want_service, bool want_shortcut,
             return false;
         }
     }
-    report(6, L"آماده‌سازی پوشه‌ی نصب");
-    if (!CreateDirectoryW(g_install_dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+    if (!boundary(ug_install_step::directory)) return abort_if_cancelled();
+    if (CreateDirectoryW(g_install_dir.c_str(), nullptr)) created_dir = true;
+    else if (GetLastError() != ERROR_ALREADY_EXISTS) {
         log += L"ساخت پوشه‌ی نصب ناموفق بود.\r\n";
         return false;
     }
-    report(18, L"بستن نسخه‌ی قبلی");
+    if (!boundary(ug_install_step::close_previous)) return abort_if_cancelled();
     stop_service();
     kill_running_app();
     Sleep(300);
     delete_service();
     setup_log(L"install: service removed, app stopped");
+    if (!boundary(ug_install_step::write_files)) return abort_if_cancelled();
     std::string exe, ico, readme;
-    report(34, L"نوشتن فایل‌های برنامه");
     if (!read_resource(PAYLOAD_EXE, exe)) { setup_log(L"install: payload exe missing"); log += L"فایل برنامه داخل نصب‌کننده پیدا نشد.\r\n"; return false; }
     if (!write_file(app_path(), exe)) {
         log += L"نوشتن UpdateGate.exe ناموفق بود.\r\n";
@@ -438,7 +507,6 @@ static bool do_install_steps(bool want_service, bool want_shortcut,
     }
     if (read_resource(PAYLOAD_ICO, ico)) write_file(g_install_dir + L"\\app.ico", ico);
     if (read_resource(PAYLOAD_README, readme)) write_file(g_install_dir + L"\\README.txt", readme);
-    report(52, L"نوشتن حذف‌کننده");
     std::string self;
     {
         HANDLE h = CreateFileW(module_path().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -452,7 +520,7 @@ static bool do_install_steps(bool want_service, bool want_shortcut,
     if (!self.empty()) write_file(g_install_dir + L"\\Uninstall.exe", self);
     bool ok = true;
     if (want_service) {
-        report(70, L"ثبت سرویس نگهبان");
+        if (!boundary(ug_install_step::install_service)) return abort_if_cancelled();
         if (!install_service()) {
             setup_log(L"install: service step failed");
             log += L"ثبت سرویس نگهبان ناموفق بود.\r\n";
@@ -460,39 +528,45 @@ static bool do_install_steps(bool want_service, bool want_shortcut,
         }
     }
     if (want_shortcut) {
-        report(84, L"ساخت شورتکات منوی استارت");
+        if (!boundary(ug_install_step::shortcut)) return abort_if_cancelled();
         if (!create_shortcut()) {
             setup_log(L"install: shortcut step failed");
             log += L"ساخت شورتکات منوی استارت ناموفق بود.\r\n";
             ok = false;
         }
     }
-    report(94, L"ثبت در «برنامه‌ها و ویژگی‌ها»");
-    if (!write_uninstall_entry()) {
-        log += L"ثبت برنامه در فهرست «برنامه‌ها و ویژگی‌ها» ناموفق بود.\r\n";
-        ok = false;
-    }
-    report(100, L"پایان");
+    if (!boundary(ug_install_step::arp)) return abort_if_cancelled();
+    if (!write_uninstall_entry(log)) ok = false;
+    if (progress) progress(ug_install_step::done);
     return ok;
 }
 
 static bool do_install(std::wstring& log) {
-    return do_install_steps(true, true, nullptr, log);
+    bool cancelled = false;
+    return do_install_steps(true, true, nullptr, nullptr, log, cancelled);
 }
 
-static bool do_uninstall(std::wstring& log) {
-    if (!restore_updates(log)) {
+static bool do_uninstall(std::wstring& log, ug_restore_verdict& verdict,
+                         const std::function<void(ug_uninstall_step, int)>& progress) {
+    auto report = [&](ug_uninstall_step step, int percent) {
+        if (progress) progress(step, percent);
+    };
+    report(ug_uninstall_step::restore, ug_uninstall_percent(ug_uninstall_step::restore));
+    if (!restore_updates(log, verdict, [&](int percent) { report(ug_uninstall_step::restore, percent); })) {
         setup_log(L"uninstall: aborted before removing files");
         return false;
     }
+    report(ug_uninstall_step::stop_guard, ug_uninstall_percent(ug_uninstall_step::stop_guard));
     stop_service();
     kill_running_app();
     Sleep(200);
+    report(ug_uninstall_step::delete_service, ug_uninstall_percent(ug_uninstall_step::delete_service));
     if (!delete_service()) {
         log += L"سرویس نگهبان پاک نشد؛ فایل‌ها حذف نشدند تا بتوانید دوباره تلاش کنید.\r\n";
         setup_log(L"uninstall: service delete failed, files kept");
         return false;
     }
+    report(ug_uninstall_step::remove_files, ug_uninstall_percent(ug_uninstall_step::remove_files));
     remove_shortcut();
     remove_uninstall_entry();
     std::wstring uninstaller = g_install_dir + L"\\Uninstall.exe";
@@ -510,6 +584,7 @@ static bool do_uninstall(std::wstring& log) {
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
     }
+    report(ug_uninstall_step::done, ug_uninstall_percent(ug_uninstall_step::done));
     setup_log(L"uninstall: complete");
     log += L"UpdateGate حذف شد و آپدیت‌ها آزاد شدند.\r\n";
     return true;
@@ -523,12 +598,37 @@ static std::wstring g_note;
 static int g_page = 0;
 static int g_percent = 0;
 static int g_hover = -1;
-static bool g_ok = true;
 static bool g_removing = false;
 static bool opt_shortcut = true;
 static bool opt_service = true;
 static bool opt_run = true;
 static float g_scale = 1.0f;
+
+enum class outcome { ok, failed, cancelled };
+
+// The install or removal runs on a worker thread and talks to the window through
+// these two messages, so nothing below is touched from the worker after it posts.
+#define WM_SETUP_PROGRESS (WM_APP + 1)
+#define WM_SETUP_DONE (WM_APP + 2)
+
+struct setup_job {
+    bool removing = false;
+    bool want_service = true;
+    bool want_shortcut = true;
+    bool ok = false;
+    bool cancelled = false;
+    std::wstring log;
+    ug_restore_verdict verdict;
+};
+
+static setup_job g_job;
+static outcome g_outcome = outcome::ok;
+static ug_restore_verdict g_verdict;
+static ug_confirmer g_confirmer;
+static std::atomic<bool> g_cancel_requested{false};
+static bool g_busy = false;
+static HANDLE g_thread = nullptr;
+static ug_install_step g_install_phase = ug_install_step::path;
 
 static const Color k_bg(0x0B, 0x0D, 0x10);
 static const Color k_card(0x12, 0x16, 0x1C);
@@ -538,6 +638,7 @@ static const Color k_text(0xE7, 0xEB, 0xF1);
 static const Color k_sub(0x8C, 0x95, 0xA4);
 static const Color k_green(0x2B, 0xD5, 0x76);
 static const Color k_red(0xE5, 0x48, 0x4D);
+static const Color k_amber(0xF2, 0xA6, 0x3B);
 static const Color k_dim(0x6C, 0x76, 0x86);
 
 enum { PAGE_WELCOME, PAGE_PATH, PAGE_OPTIONS, PAGE_BUSY, PAGE_DONE };
@@ -602,6 +703,17 @@ static void draw_button(Graphics& g, const RectF& r, const std::wstring& text, c
           StringAlignmentCenter);
 }
 
+// Cancel is offered only while it can actually be honoured: before the step that
+// tears down an older install. Once the worker publishes a later step the button is
+// withdrawn and the window says why, instead of accepting a click that cannot work.
+static bool busy_cancel_possible() {
+    if (!g_busy || g_job.removing) return false;
+    if (g_cancel_requested.load()) return false;
+    return ug_install_cancel_safe(g_install_phase);
+}
+
+static bool confirming_now() { return g_confirmer.armed != ug_confirm_action::none; }
+
 static void paint(HWND hwnd, HDC dc) {
     RECT client = {};
     GetClientRect(hwnd, &client);
@@ -623,13 +735,23 @@ static void paint(HWND hwnd, HDC dc) {
     fill_round(g, card, 12 * g_scale, k_card, k_border);
 
     float x = inner_x(), cw = inner_w(w);
+    const bool confirming = g_confirmer.armed != ug_confirm_action::none;
     if (g_page == PAGE_WELCOME) {
         if (installed()) {
-            label(g, L"UpdateGate از قبل نصب شده است", R(x, 100, cw, 34), 19, k_text, true, true, StringAlignmentFar);
-            label(g, L"اگر می‌خواهید پاکش کنید، دکمه‌ی قرمز را بزنید. با حذف نصب، آپدیت‌های ویندوز آزاد می‌شوند و سرویس نگهبان پاک می‌شود.",
-                  R(x, 146, cw, 54), 12.5f, k_sub, false, true, StringAlignmentFar);
-            label(g, L"مسیر نصب فعلی", R(x, 212, cw, 18), 11, k_dim, false, true, StringAlignmentFar);
-            label(g, g_install_dir, R(x, 238, cw, 20), 12, k_sub, false, false, StringAlignmentFar);
+            if (confirming) {
+                // The consequences and the way back replace the welcome text for as
+                // long as the red button is armed.
+                label(g, ug_confirm_title(g_confirmer.armed), R(x, 96, cw, 46), 15, k_amber, true, true,
+                      StringAlignmentFar);
+                label(g, ug_confirm_body(g_confirmer.armed) + L"\n" + ug_confirm_undo(g_confirmer.armed),
+                      R(x, 148, cw, 120), 12, k_text, false, true, StringAlignmentFar);
+            } else {
+                label(g, L"UpdateGate از قبل نصب شده است", R(x, 100, cw, 34), 19, k_text, true, true, StringAlignmentFar);
+                label(g, L"اگر می‌خواهید پاکش کنید، دکمه‌ی قرمز را بزنید. با حذف نصب، آپدیت‌های ویندوز آزاد می‌شوند و سرویس نگهبان پاک می‌شود.",
+                      R(x, 146, cw, 54), 12.5f, k_sub, false, true, StringAlignmentFar);
+                label(g, L"مسیر نصب فعلی", R(x, 212, cw, 18), 11, k_dim, false, true, StringAlignmentFar);
+                label(g, g_install_dir, R(x, 238, cw, 20), 12, k_sub, false, false, StringAlignmentFar);
+            }
         } else {
             label(g, L"به UpdateGate خوش آمدید", R(x, 100, cw, 34), 20, k_text, true, true, StringAlignmentFar);
             label(g, L"این نصب‌کننده برنامه را روی این سیستم نصب می‌کند. بعد از نصب با یک دکمه می‌توانید آپدیت‌های ویندوز را قفل یا آزاد کنید و یک سرویس نگهبان هم اجازه نمی‌دهد ویندوز قفل را بشکند.",
@@ -668,33 +790,52 @@ static void paint(HWND hwnd, HDC dc) {
         wchar_t pct[32];
         wsprintfW(pct, L"%d%%", g_percent);
         label(g, pct, R(x, 216, cw, 20), 11, k_sub, false, true, StringAlignmentFar);
+        if (g_job.removing) {
+            label(g, L"حذف نصب یک مرحله‌ی واحد است و لغو ندارد؛ نتیجه‌ی تأییدشده در پایان نشان داده می‌شود.",
+                  R(x, 240, cw, 44), 11.5f, k_dim, false, true, StringAlignmentFar);
+        } else if (g_cancel_requested.load()) {
+            label(g, L"در حال لغو…", R(x, 240, cw, 20), 11.5f, k_dim, false, true, StringAlignmentFar);
+        } else if (busy_cancel_possible()) {
+            label(g, L"لغو تا پیش از نوشتن فایل‌ها امن است.", R(x, 240, cw, 20), 11.5f, k_dim, false, true,
+                  StringAlignmentFar);
+        } else {
+            label(g, L"لغو دیگر ممکن نیست: نسخه‌ی قبلی پاک شده و باید این نصب کامل شود.",
+                  R(x, 240, cw, 44), 11.5f, k_dim, false, true, StringAlignmentFar);
+        }
     } else {
         if (g_removing) {
-            label(g, g_ok ? L"حذف کامل شد" : L"حذف کامل نشد", R(x, 104, cw, 34), 20,
-                  g_ok ? k_green : k_red, true, true, StringAlignmentFar);
-            if (g_ok) {
+            if (g_outcome == outcome::ok) {
+                label(g, L"حذف کامل شد", R(x, 104, cw, 34), 20, k_green, true, true, StringAlignmentFar);
                 label(g, L"آپدیت‌های ویندوز آزاد شدند و سرویس نگهبان پاک شد.", R(x, 146, cw, 44), 12.5f, k_sub,
                       false, true, StringAlignmentFar);
             } else {
+                label(g, L"حذف کامل نشد", R(x, 104, cw, 34), 20, k_red, true, true, StringAlignmentFar);
                 label(g, L"آپدیت‌ها آزاد نشدند؛ فایل‌ها حذف نشدند تا بتوانید خطا را برطرف و دوباره تلاش کنید.",
                       R(x, 146, cw, 44), 12.5f, k_sub, false, true, StringAlignmentFar);
             }
-        } else {
-            label(g, g_ok ? L"نصب کامل شد" : L"نصب کامل نشد", R(x, 104, cw, 34), 20,
-                  g_ok ? k_green : k_red, true, true, StringAlignmentFar);
-            if (g_ok) {
-                label(g, L"UpdateGate نصب شد و از منوی استارت هم اجرا می‌شود.", R(x, 146, cw, 44), 12.5f, k_sub,
+            // The verified outcome, not a sentence somebody typed: the exit code of
+            // the --allow that ran and the start type the SCM holds afterwards.
+            const bool verified = ug_restore_verified(g_verdict);
+            label(g, ug_restore_line(g_verdict), R(x, 186, cw, 36), 11, verified ? k_green : k_amber, false, true,
+                  StringAlignmentFar);
+        } else if (g_outcome == outcome::cancelled) {
+            label(g, L"نصب لغو شد", R(x, 104, cw, 34), 20, k_amber, true, true, StringAlignmentFar);
+            label(g, L"هیچ تغییری روی سیستم اعمال نشد. هر وقت خواستید دوباره همین نصب‌کننده را اجرا کنید.",
+                  R(x, 146, cw, 44), 12.5f, k_sub, false, true, StringAlignmentFar);
+        } else if (g_outcome == outcome::ok) {
+            label(g, L"نصب کامل شد", R(x, 104, cw, 34), 20, k_green, true, true, StringAlignmentFar);
+            label(g, L"UpdateGate نصب شد و از منوی استارت هم اجرا می‌شود.", R(x, 146, cw, 44), 12.5f, k_sub,
+                  false, true, StringAlignmentFar);
+            label(g, g_install_dir, R(x, 174, cw, 20), 11.5f, k_dim, false, false, StringAlignmentFar);
+            if (opt_service)
+                label(g, L"سرویس نگهبان فعال است و قفل را نگه می‌دارد.", R(x, 200, cw, 20), 11.5f, k_dim,
                       false, true, StringAlignmentFar);
-                label(g, g_install_dir, R(x, 174, cw, 20), 11.5f, k_dim, false, false, StringAlignmentFar);
-                if (opt_service)
-                    label(g, L"سرویس نگهبان فعال است و قفل را نگه می‌دارد.", R(x, 200, cw, 20), 11.5f, k_dim,
-                          false, true, StringAlignmentFar);
-            } else {
-                label(g, L"برخی مراحل نصب ناموفق بود. جزئیات زیر را ببینید و دوباره تلاش کنید.",
-                      R(x, 146, cw, 44), 12.5f, k_sub, false, true, StringAlignmentFar);
-            }
+        } else {
+            label(g, L"نصب کامل نشد", R(x, 104, cw, 34), 20, k_red, true, true, StringAlignmentFar);
+            label(g, L"برخی مراحل نصب ناموفق بود. جزئیات زیر را ببینید و دوباره تلاش کنید.",
+                  R(x, 146, cw, 44), 12.5f, k_sub, false, true, StringAlignmentFar);
         }
-        if (!g_ok && !g_note.empty()) {
+        if (g_outcome == outcome::failed && !g_note.empty()) {
             std::wstring note = g_note;
             while (!note.empty() && (note.back() == L'\r' || note.back() == L'\n')) note.pop_back();
             label(g, note, R(x, 226, cw, 76), 11, k_red, false, true, StringAlignmentFar);
@@ -706,7 +847,7 @@ static void paint(HWND hwnd, HDC dc) {
         std::wstring primary_text = L"بعدی";
         Color primary_fill = k_green;
         if (g_page == PAGE_WELCOME && installed()) {
-            primary_text = L"حذف نصب";
+            primary_text = confirming ? ug_confirm_armed_label(g_confirmer.armed) : L"حذف نصب";
             primary_fill = k_red;
         }
         if (g_page == PAGE_OPTIONS) primary_text = L"نصب";
@@ -716,10 +857,14 @@ static void paint(HWND hwnd, HDC dc) {
                                  min(255, primary_fill.GetB() + 18));
         }
         draw_button(g, R(24, by, bw, bh), primary_text, primary_fill, Color(255, 255, 255), false);
-        if (g_page != PAGE_DONE) draw_button(g, R(24 + bw + 12, by, bw, bh), L"انصراف", k_card, k_text, true);
-        if (g_page == PAGE_PATH) draw_button(g, R(x + cw - 150 - 10, 196 + 9, 150, 36), L"تغییر…", k_card, k_text, true);
-    } else {
-        label(g, L"لطفاً صبر کنید…", R(24, 386, 300, 28), 12, k_dim, false, true, StringAlignmentNear);
+        if (g_page != PAGE_DONE)
+            draw_button(g, R(24 + bw + 12, by, bw, bh), confirming ? L"لغو" : L"انصراف", k_card, k_text, true);
+        if (g_page == PAGE_PATH && !confirming)
+            draw_button(g, R(x + cw - 150 - 10, 196 + 9, 150, 36), L"تغییر…", k_card, k_text, true);
+    } else if (busy_cancel_possible()) {
+        draw_button(g, R(24, by, bw, bh), L"انصراف", k_card, k_text, true);
+    } else if (!g_job.removing && !g_cancel_requested.load()) {
+        label(g, L"این مرحله قابل لغو نیست", R(24, 392, 300, 24), 11.5f, k_dim, false, true, StringAlignmentNear);
     }
 }
 
@@ -750,45 +895,58 @@ static void choose_folder() {
     UpdateWindow(g_hwnd);
 }
 
-static void run_install() {
-    g_removing = false;
+// The worker: runs the install or the removal and reports every step to the window.
+// It never touches a GDI+ object, a window flag or a widget; after the last post it
+// returns, so the UI thread owns everything the window shows.
+static DWORD WINAPI setup_worker(void*) {
+    if (g_job.removing) {
+        g_job.ok = do_uninstall(g_job.log, g_job.verdict, [](ug_uninstall_step step, int percent) {
+            PostMessageW(g_hwnd, WM_SETUP_PROGRESS, static_cast<WPARAM>(static_cast<int>(step)),
+                         static_cast<LPARAM>(percent));
+        });
+    } else {
+        g_job.ok = do_install_steps(g_job.want_service, g_job.want_shortcut,
+                                    [](ug_install_step step) {
+                                        PostMessageW(g_hwnd, WM_SETUP_PROGRESS,
+                                                     static_cast<WPARAM>(static_cast<int>(step)),
+                                                     static_cast<LPARAM>(ug_install_percent(step)));
+                                    },
+                                    []() { return g_cancel_requested.load(); }, g_job.log, g_job.cancelled);
+    }
+    PostMessageW(g_hwnd, WM_SETUP_DONE, 0, 0);
+    return 0;
+}
+
+static void start_job(bool removing) {
+    g_job = setup_job();
+    g_job.removing = removing;
+    g_job.want_service = opt_service;
+    g_job.want_shortcut = opt_shortcut;
+    g_cancel_requested = false;
+    g_removing = removing;
+    g_confirmer.cancel();
     g_page = PAGE_BUSY;
     g_percent = 0;
-    g_step = L"در حال آماده‌سازی…";
+    g_outcome = outcome::ok;
+    g_note.clear();
+    g_verdict = ug_restore_verdict();
+    g_install_phase = ug_install_step::path;
+    g_step = removing ? ug_uninstall_text(ug_uninstall_step::restore) : ug_install_text(ug_install_step::path);
+    g_busy = true;
     InvalidateRect(g_hwnd, nullptr, TRUE);
     UpdateWindow(g_hwnd);
-    std::wstring log;
-    g_ok = do_install_steps(opt_service, opt_shortcut, [](int p, const std::wstring& t) {
-        g_percent = p;
-        g_step = t;
-        InvalidateRect(g_hwnd, nullptr, TRUE);
-        UpdateWindow(g_hwnd);
-        Sleep(140);
-    }, log);
-    g_note = log;
-    g_percent = 100;
-    Sleep(200);
-    g_page = PAGE_DONE;
-    InvalidateRect(g_hwnd, nullptr, FALSE);
+    g_thread = CreateThread(nullptr, 0, setup_worker, nullptr, 0, nullptr);
+    // Without a thread the work still runs and still reports; the window would just
+    // stop repainting for as long as it takes, which is the old behaviour, not a hang.
+    if (!g_thread) setup_worker(nullptr);
 }
 
-static void run_remove() {
-    g_removing = true;
-    g_page = PAGE_BUSY;
-    g_percent = 15;
-    g_step = L"آزادکردن آپدیت‌ها…";
-    InvalidateRect(g_hwnd, nullptr, TRUE);
-    UpdateWindow(g_hwnd);
-    std::wstring log;
-    g_ok = do_uninstall(log);
-    g_note = log;
-    g_percent = 100;
-    g_page = PAGE_DONE;
-    InvalidateRect(g_hwnd, nullptr, FALSE);
-}
+static void run_install() { start_job(false); }
+
+static void run_remove() { start_job(true); }
 
 static void finish_and_close() {
-    if (!g_removing && g_ok && opt_run && installed())
+    if (!g_removing && g_outcome == outcome::ok && opt_run && installed())
         ShellExecuteW(nullptr, L"runas", app_path().c_str(), nullptr, g_install_dir.c_str(), SW_SHOWNORMAL);
     DestroyWindow(g_hwnd);
 }
@@ -796,15 +954,17 @@ static void finish_and_close() {
 static int hit_test(float w, float x, float y) {
     auto in = [&](const RectF& r) { return x >= r.X && x <= r.GetRight() && y >= r.Y && y <= r.GetBottom(); };
     float bw = 150, bh = 44, by = 378;
-    if (g_page != PAGE_BUSY) {
-        if (in(RectF(24, by, bw, bh))) {
-            if (g_page == PAGE_WELCOME) return installed() ? ID_REMOVE : ID_NEXT;
-            if (g_page == PAGE_DONE) return ID_FINISH;
-            return ID_NEXT;
-        }
-        if (g_page != PAGE_DONE && in(RectF(24 + bw + 12, by, bw, bh))) return ID_CANCEL;
+    if (g_page == PAGE_BUSY) {
+        if (busy_cancel_possible() && in(RectF(24, by, bw, bh))) return ID_CANCEL;
+        return ID_NONE;
     }
-    if (g_page == PAGE_PATH) {
+    if (in(RectF(24, by, bw, bh))) {
+        if (g_page == PAGE_WELCOME) return installed() ? ID_REMOVE : ID_NEXT;
+        if (g_page == PAGE_DONE) return ID_FINISH;
+        return ID_NEXT;
+    }
+    if (g_page != PAGE_DONE && in(RectF(24 + bw + 12, by, bw, bh))) return ID_CANCEL;
+    if (g_page == PAGE_PATH && !confirming_now()) {
         float cw = inner_w(w);
         if (in(RectF(inner_x() + cw - 150 - 10, 196 + 9, 150, 36))) return ID_BROWSE;
     }
@@ -826,6 +986,43 @@ static LRESULT WINAPI proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HDC dc = BeginPaint(hwnd, &ps);
         paint(hwnd, dc);
         EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_CREATE:
+        // Drives the confirmation timeout only; progress arrives as messages.
+        SetTimer(hwnd, 1, 1000, nullptr);
+        return 0;
+    case WM_TIMER:
+        if (g_confirmer.expired(static_cast<long long>(GetTickCount64()))) InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_SETUP_PROGRESS: {
+        const int phase = static_cast<int>(wp);
+        g_percent = static_cast<int>(lp);
+        if (g_job.removing) {
+            g_step = ug_uninstall_text(static_cast<ug_uninstall_step>(phase));
+        } else {
+            g_install_phase = static_cast<ug_install_step>(phase);
+            g_step = ug_install_text(g_install_phase);
+            // A cancel that arrived after the last cancellable boundary cannot be
+            // honoured; drop it here so the window stops claiming it is cancelling.
+            if (g_cancel_requested.load() && !ug_install_cancel_safe(g_install_phase)) g_cancel_requested = false;
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+    case WM_SETUP_DONE: {
+        if (g_thread) {
+            WaitForSingleObject(g_thread, 5000);
+            CloseHandle(g_thread);
+            g_thread = nullptr;
+        }
+        g_busy = false;
+        g_percent = 100;
+        g_note = g_job.log;
+        g_verdict = g_job.verdict;
+        g_outcome = g_job.cancelled ? outcome::cancelled : (g_job.ok ? outcome::ok : outcome::failed);
+        g_page = PAGE_DONE;
+        InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
     case WM_DPICHANGED: {
@@ -852,6 +1049,24 @@ static LRESULT WINAPI proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         GetClientRect(hwnd, &client);
         float x = (float)GET_X_LPARAM(lp) / g_scale, y = (float)GET_Y_LPARAM(lp) / g_scale;
         int id = hit_test(client.right / g_scale, x, y);
+        if (g_page == PAGE_BUSY) {
+            if (id == ID_CANCEL && busy_cancel_possible()) {
+                g_cancel_requested = true;
+                g_step = L"در حال لغو…";
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        // Every click goes through the confirmation first: a destructive action is
+        // only armed, and a second click on the same control within the timeout runs
+        // it. Any other click cancels the arm and does nothing else, so the panel
+        // never turns an "escape" click into an action.
+        const ug_confirm_action action = id == ID_REMOVE ? ug_confirm_action::uninstall : ug_confirm_action::none;
+        const ug_confirm_event event = g_confirmer.click(action, static_cast<long long>(GetTickCount64()));
+        if (event == ug_confirm_event::armed || event == ug_confirm_event::disarmed) {
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         if (id == ID_CANCEL) {
             DestroyWindow(hwnd);
         } else if (id == ID_NEXT) {
@@ -873,10 +1088,20 @@ static LRESULT WINAPI proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_CLOSE:
-        if (g_page == PAGE_BUSY) return 0;
+        if (g_page == PAGE_BUSY) {
+            // Closing would abandon a worker mid-install; offer the cancel that the
+            // worker can honour instead of hiding the work behind a dead window.
+            if (busy_cancel_possible()) g_cancel_requested = true;
+            return 0;
+        }
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
+        if (g_thread) {
+            WaitForSingleObject(g_thread, 5000);
+            CloseHandle(g_thread);
+            g_thread = nullptr;
+        }
         PostQuitMessage(0);
         return 0;
     }
@@ -944,7 +1169,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (arg == L"--install" || arg == L"--uninstall") {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         std::wstring log;
-        bool ok = arg == L"--install" ? do_install(log) : do_uninstall(log);
+        bool ok = false;
+        if (arg == L"--install") {
+            ok = do_install(log);
+        } else {
+            ug_restore_verdict verdict;
+            ok = do_uninstall(log, verdict, nullptr);
+        }
         CoUninitialize();
         return ok ? 0 : 1;
     }

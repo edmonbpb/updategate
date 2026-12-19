@@ -37,6 +37,25 @@ All notable changes to UpdateGate are documented here. Versions come from
   that was already disabled before the first block: the gate has no stable task identity across a
   rename, so the tracked folders are the safe unit. The README says this instead of implying the
   snapshot can tell the gate's change from the user's.
+### Fixed
+
+- Add/Remove Programs entry (`arp.h`): `NoModify`/`NoRepair` were written as `REG_DWORD` from a
+  wide string, so the registry held `0x31` instead of `1`; there was no `EstimatedSize` or
+  `InstallDate`, no `VersionMajor`/`VersionMinor`, and a missing `Uninstall.exe` was still named as
+  the remove command. The entry is now written from measured file sizes and read back value by
+  value before the install reports success; `DisplayVersion`, `VersionMajor` and `VersionMinor` come
+  from `version.h`, and an entry without an uninstaller is written with `NoRemove` instead of a
+  command that cannot work.
+- The red button and "remove guard service" no longer act on a single click (`confirm.h`): the first
+  click states what the lock does to the whole machine (Store, Defender definitions, drivers, the
+  failed-update banner in Settings) or what removing the guard gives up, names the way back, and
+  arms the button; the second click runs it, any other click cancels. The CLI is unchanged.
+- The installer no longer runs install/uninstall on the window's message thread: work moved to a
+  worker that publishes progress, Cancel is honoured until the last safe step and then honestly
+  withdrawn, the window no longer freezes during the restore wait, and the uninstall page shows the
+  verified outcome (the `--allow` exit code and the `wuauserv` start type) instead of a green tick.
+- `tests/build_tests.bat` runs a 107-check harness over the ARP values (on a throwaway HKCU key),
+  every confirmation transition and the installer's progress/cancel/verdict rules; CI runs it.
 
 ## [1.1.1] - 2026-12-19
 

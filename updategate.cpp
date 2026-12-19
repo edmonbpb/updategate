@@ -1,6 +1,8 @@
 ﻿// language: C++, file: updategate.cpp, target: Windows 10/11 x64, MSVC
 // Two-button Windows Update gate with a resident watchdog service.
 #include "aclcheck.h"
+#include "restore_handshake.h"
+#include "servicecfg.h"
 #include <windows.h>
 #include <windowsx.h>
 #include <shlobj.h>
@@ -8,6 +10,7 @@
 #include <vector>
 #include <map>
 #include <cstdio>
+#include <cstdlib>
 #include <cwchar>
 
 #pragma comment(lib, "user32.lib")
@@ -28,9 +31,27 @@
 static SERVICE_STATUS_HANDLE g_svc_status = nullptr;
 static SERVICE_STATUS g_svc_state = {};
 static volatile bool g_svc_stop = false;
-static HANDLE g_svc_event = nullptr;
+static HANDLE g_svc_event = nullptr;  // stop/shutdown
+static HANDLE g_svc_wake = nullptr;   // user-defined restore wake-up
 static std::wstring g_data_dir;
 static std::wstring g_exe_path;
+
+// Guard cadence: services and policies every k_enforce_interval_ms, the full task
+// sweep every tenth pass, and a pending restore request is noticed within
+// k_idle_poll_ms even when the wake control never arrives.
+static const DWORD k_enforce_interval_ms = 30000;
+static const DWORD k_idle_poll_ms = 2000;
+
+// User-defined service control code the app sends after writing a restore request,
+// so the guard picks it up immediately instead of at its next poll. The request
+// file is still the only thing that authorises the work; this is just a doorbell,
+// and a guard that ignores it still finds the request within k_idle_poll_ms.
+#define UG_SVC_CONTROL_RESTORE 128
+
+// How long --allow / --block wait for the guard's verdict, and how long they wait
+// for an installed guard to reach SERVICE_RUNNING.
+static const DWORD k_handshake_timeout_ms = 30000;
+static const DWORD k_guard_start_wait_ms = 8000;
 
 // ---------------------------------------------------------------- utilities
 
@@ -52,7 +73,10 @@ static bool ensure_data_dir() {
 }
 
 static std::wstring read_text(const std::wstring& path) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+    // FILE_SHARE_DELETE too: a writer publishes state files by renaming over them, and
+    // a reader that held the file without that share mode would make the write fail.
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return {};
     std::string data;
@@ -68,26 +92,7 @@ static std::wstring read_text(const std::wstring& path) {
 
 static bool write_text(const std::wstring& path, const std::wstring& text) {
     // Temp file + atomic replace so readers never observe a truncated state file.
-    std::wstring temp = path + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
-    HANDLE h = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                            FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    int need = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), nullptr, 0, nullptr, nullptr);
-    std::string data(need, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), data.data(), need, nullptr, nullptr);
-    DWORD wrote = 0;
-    BOOL ok = WriteFile(h, data.data(), (DWORD)data.size(), &wrote, nullptr);
-    if (ok) ok = FlushFileBuffers(h);
-    CloseHandle(h);
-    if (!ok) {
-        DeleteFileW(temp.c_str());
-        return false;
-    }
-    if (!MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(temp.c_str());
-        return false;
-    }
-    return true;
+    return ug_write_file_text(path, text);
 }
 
 static const DWORD k_log_max_bytes = 1024 * 1024;
@@ -310,6 +315,22 @@ static bool start_service(const wchar_t* name) {
     if (svc) { ok = StartServiceW(svc, 0, nullptr) != FALSE; CloseServiceHandle(svc); }
     CloseServiceHandle(scm);
     return ok;
+}
+
+// What one restore attempt achieved for a gated service. A launch-protected
+// service (WaaSMedicSvc on Windows 10/11) refuses ChangeServiceConfig with access
+// denied even for LocalSystem, so a denial on a protected service is a documented
+// limitation to report, not an unexplained failure. Writing the Start value into
+// the registry behind the SCM would hide the change from QueryServiceConfig until
+// a reboot, which is why that is not done here.
+enum class service_restore : int { restored, protected_denied, refused, unverified };
+
+static service_restore classify_service_restore(bool known, DWORD measured, DWORD requested, DWORD error,
+                                                DWORD launch_level) {
+    if (!known) return service_restore::unverified;
+    if (measured == requested) return service_restore::restored;
+    if (launch_level != 0 && error == ERROR_ACCESS_DENIED) return service_restore::protected_denied;
+    return service_restore::refused;
 }
 
 // ---------------------------------------------------------------- tasks
@@ -568,27 +589,54 @@ struct op_result {
     std::wstring summary;
     std::vector<std::wstring> notes;
     std::vector<std::wstring> failures;
+    std::vector<std::wstring> exceptions;
     void note(const std::wstring& text) { notes.push_back(text); }
     void fail(const std::wstring& text) {
         ok = false;
         notes.push_back(text);
         failures.push_back(text);
     }
+    // A documented limitation: it goes into the notes but does not fail the
+    // operation, so the caller can tell "restored" from "restored as far as this
+    // machine allows".
+    void except(const std::wstring& text) {
+        notes.push_back(text);
+        exceptions.push_back(text);
+    }
 };
 
 static int g_tasks_disabled = 0;
 static int g_tasks_total = 0;
-static void refresh_task_counters();
+static long long g_tasks_measured_at = 0;  // unix seconds the counters above were measured at
+static bool g_tasks_stale = true;          // counters are not backed by a measurement in this process
+static bool refresh_task_counters();
 static void write_status_file();
 
 struct assessment {
     gate_mode mode = gate_mode::allowed;
     int services_total = 0;
     int services_disabled = 0;
+    // Disabled services that refuse ChangeServiceConfig even for SYSTEM because
+    // they are launch-protected: they are counted apart so a machine can be
+    // "allowed" when everything Windows lets us restore is restored.
+    int services_exempt = 0;
     int tasks_total = 0;
     int tasks_enabled = 0;
     std::vector<std::wstring> reasons;
 };
+
+// The mode the gate reports, derived from measurements only. `services_exempt`
+// counts disabled services that Windows itself will not let us re-enable, so a
+// machine whose only disabled service is launch-protected still reads "allowed".
+static gate_mode derive_gate_mode(int services_total, int services_disabled, int services_exempt,
+                                  int tasks_total, int tasks_enabled) {
+    if (services_total == 3 && services_disabled == 3 && tasks_total > 0 && tasks_enabled == 0)
+        return gate_mode::blocked;
+    if (services_total == 3 && services_disabled == services_exempt && tasks_total > 0 &&
+        tasks_enabled == tasks_total)
+        return gate_mode::allowed;
+    return gate_mode::partial;
+}
 
 static assessment assess_state(const std::vector<task_info>& tasks) {
     assessment a;
@@ -599,8 +647,12 @@ static assessment assess_state(const std::vector<task_info>& tasks) {
             continue;
         }
         a.services_total++;
-        if (start == SERVICE_DISABLED) a.services_disabled++;
-        else a.reasons.push_back(std::wstring(L"service ") + name + L": start type " + std::to_wstring(start));
+        if (start == SERVICE_DISABLED) {
+            a.services_disabled++;
+            if (ug_service_launch_protected(name) != 0) a.services_exempt++;
+        } else {
+            a.reasons.push_back(std::wstring(L"service ") + name + L": start type " + std::to_wstring(start));
+        }
     }
     a.tasks_total = (int)tasks.size();
     for (const auto& t : tasks) {
@@ -608,23 +660,20 @@ static assessment assess_state(const std::vector<task_info>& tasks) {
         a.tasks_enabled++;
         if (a.reasons.size() < 6) a.reasons.push_back(L"task enabled: " + t.name);
     }
-    if (a.services_total == 3 && a.services_disabled == 3 && a.tasks_total > 0 && a.tasks_enabled == 0) {
-        a.mode = gate_mode::blocked;
+    a.mode = derive_gate_mode(a.services_total, a.services_disabled, a.services_exempt, a.tasks_total,
+                              a.tasks_enabled);
+    if (a.mode == gate_mode::blocked || a.mode == gate_mode::allowed) {
         a.reasons.clear();
-    } else if (a.services_total == 3 && a.services_disabled == 0 && a.tasks_total > 0 &&
-               a.tasks_enabled == a.tasks_total) {
-        a.mode = gate_mode::allowed;
-        a.reasons.clear();
-    } else {
-        a.mode = gate_mode::partial;
-        if (a.reasons.empty()) a.reasons.push_back(L"not every gated service or update task could be verified");
+    } else if (a.reasons.empty()) {
+        a.reasons.push_back(L"not every gated service or update task could be verified");
     }
     return a;
 }
 
 static gate_mode display_mode(const assessment& a) {
     if (a.mode == gate_mode::blocked) return gate_mode::blocked;
-    if (read_mode() == gate_mode::allowed && a.services_total == 3 && a.services_disabled == 0)
+    if (read_mode() == gate_mode::allowed && a.services_total == 3 &&
+        a.services_disabled == a.services_exempt)
         return gate_mode::allowed;
     return gate_mode::partial;
 }
@@ -759,15 +808,30 @@ static op_result apply_allow() {
         force_service_start(name.c_str(), start, &error);
         DWORD measured = 0;
         bool known = service_start_type(name.c_str(), measured);
-        if (known && measured == start) {
+        const DWORD launch_level = ug_service_launch_protected(name.c_str());
+        switch (classify_service_restore(known, measured, start, error, launch_level)) {
+        case service_restore::restored:
             r.note(L"service " + name + L": start type " + std::to_wstring(start));
-        } else if (known) {
+            break;
+        case service_restore::protected_denied:
+            // Report the limit instead of failing an otherwise complete restore.
+            r.except(L"exception: service " + name + L" is launch-protected (level " +
+                     std::to_wstring(launch_level) +
+                     L"); Windows refuses to change its start type even for LocalSystem, so it stays "
+                     L"disabled. Its registry Start value is not rewritten behind the SCM. Windows Update "
+                     L"works without this repair service; see README \x2014 Known limitations.");
+            log_line(L"restore: launch-protected service left disabled (documented exception)");
+            break;
+        case service_restore::refused: {
             wchar_t buf[64];
             swprintf_s(buf, L" (error %lu)", error);
             r.fail(L"service " + name + L": restore failed, start type " + std::to_wstring(measured) + buf);
             log_failure(name.c_str(), error);
-        } else {
+            break;
+        }
+        case service_restore::unverified:
             r.fail(L"service " + name + L": state could not be verified");
+            break;
         }
     }
     auto recorded_disabled = [&](const std::wstring& name) {
@@ -834,6 +898,66 @@ static op_result apply_allow() {
     return r;
 }
 
+// Task counters published in status.ini carry the time of the measurement behind
+// them, because the app, the guard and the CLI all publish this file and 1.1.0 let
+// an older in-memory copy overwrite a fresher measurement (observed: 23/23 while 19
+// tasks were disabled). A writer now publishes the freshest measurement it knows
+// about and never its own older numbers, and says when the numbers are stale.
+struct published_counters {
+    bool present = false;
+    int disabled = 0;
+    int total = 0;
+    long long measured_at = 0;
+    bool stale = true;
+};
+
+static published_counters read_published_counters() {
+    published_counters p;
+    const std::wstring text = read_text(data_path(L"status.ini"));
+    long long disabled = -1;
+    long long total = -1;
+    for (const auto& line : ug_split_lines(text)) {
+        const size_t eq = line.find(L'=');
+        if (eq == std::wstring::npos) continue;
+        const std::wstring key = line.substr(0, eq);
+        const std::wstring value = line.substr(eq + 1);
+        long long number = 0;
+        if (key == L"tasks_disabled" && ug_parse_seconds(value, number)) disabled = number;
+        else if (key == L"tasks_total" && ug_parse_seconds(value, number)) total = number;
+        else if (key == L"tasks_measured_at" && ug_parse_seconds(value, number)) p.measured_at = number;
+        else if (key == L"tasks_stale") p.stale = value != L"0";
+    }
+    if (disabled >= 0 && total >= 0 && p.measured_at > 0) {
+        p.present = true;
+        p.disabled = (int)disabled;
+        p.total = (int)total;
+    }
+    return p;
+}
+
+// A measurement is fresh while it is younger than the guard's own republish cycle
+// and usable while it can still be believed at all. The window shows the age of a
+// fresh measurement and refuses to derive "blocked" from an unusable one; 1.1.0
+// presented week-old counters as current.
+static const long long k_counters_fresh_s = 420;   // the guard republishes every 5 minutes
+static const long long k_counters_usable_s = 3600;
+
+struct counter_view {
+    long long age_s = -1;  // -1 when there is no measurement at all
+    bool fresh = false;
+    bool usable = false;
+};
+
+static counter_view evaluate_counters(int total, bool stale, long long measured_at, long long now) {
+    counter_view view;
+    if (total <= 0 || stale || measured_at <= 0) return view;
+    view.age_s = now - measured_at;
+    if (view.age_s < 0) view.age_s = 0;
+    view.fresh = view.age_s <= k_counters_fresh_s;
+    view.usable = view.age_s <= k_counters_usable_s;
+    return view;
+}
+
 static void write_status_file() {
     ensure_data_dir();
     std::wstring text;
@@ -847,8 +971,21 @@ static void write_status_file() {
     reg_value auo = reg_read_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"AUOptions");
     text += std::wstring(L"noautoupdate=") + (nau.exists ? std::to_wstring(nau.value) : L"absent") + L"\r\n";
     text += std::wstring(L"auoptions=") + (auo.exists ? std::to_wstring(auo.value) : L"absent") + L"\r\n";
-    text += std::wstring(L"tasks_disabled=") + std::to_wstring(g_tasks_disabled) + L"\r\n";
-    text += std::wstring(L"tasks_total=") + std::to_wstring(g_tasks_total) + L"\r\n";
+    int disabled = g_tasks_disabled;
+    int total = g_tasks_total;
+    long long measured_at = g_tasks_measured_at;
+    bool stale = g_tasks_stale || g_tasks_measured_at == 0;
+    const published_counters published = read_published_counters();
+    if (published.present && published.measured_at > measured_at) {
+        disabled = published.disabled;
+        total = published.total;
+        measured_at = published.measured_at;
+        stale = published.stale;
+    }
+    text += std::wstring(L"tasks_disabled=") + std::to_wstring(disabled) + L"\r\n";
+    text += std::wstring(L"tasks_total=") + std::to_wstring(total) + L"\r\n";
+    text += std::wstring(L"tasks_measured_at=") + std::to_wstring(measured_at) + L"\r\n";
+    text += std::wstring(L"tasks_stale=") + (stale ? L"1" : L"0") + L"\r\n";
     static std::wstring last_written;
     if (text == last_written) return;
     std::wstring path = data_path(L"status.ini");
@@ -867,8 +1004,19 @@ static void count_tasks(const std::vector<task_info>& tasks) {
     }
 }
 
-static void refresh_task_counters() {
-    count_tasks(enumerate_update_tasks());
+// Re-measures the tracked tasks. An empty enumeration counts as a failure (missing
+// or refused schtasks), not as a machine without update tasks: the old numbers are
+// kept but marked stale so no reader can mistake them for a fresh measurement.
+static bool refresh_task_counters() {
+    const std::vector<task_info> tasks = enumerate_update_tasks();
+    if (tasks.empty()) {
+        g_tasks_stale = true;
+        return false;
+    }
+    count_tasks(tasks);
+    g_tasks_measured_at = ug_now_seconds();
+    g_tasks_stale = false;
+    return true;
 }
 
 static void enforce_quiet(bool full) {
@@ -887,7 +1035,13 @@ static void enforce_quiet(bool full) {
                 log_line(L"guard: re-disabled a task");
             }
         }
-        count_tasks(tasks);
+        if (tasks.empty()) {
+            g_tasks_stale = true;
+        } else {
+            count_tasks(tasks);
+            g_tasks_measured_at = ug_now_seconds();
+            g_tasks_stale = false;
+        }
     }
     reg_value nau = reg_read_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"NoAutoUpdate");
     if (!nau.exists || nau.value != 1) reg_write_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"NoAutoUpdate", 1);
@@ -916,7 +1070,13 @@ static std::wstring status_report(bool compact, bool persian = false) {
                                     start == SERVICE_DEMAND_START ? L"manual" : L"other";
         const wchar_t* state_text = state == SERVICE_RUNNING ? L"running" :
                                     state == SERVICE_STOPPED ? L"stopped" : L"pending";
-        out += std::wstring(name) + L": " + start_text + L" / " + state_text + L"\r\n";
+        std::wstring line = std::wstring(name) + L": " + start_text + L" / " + state_text;
+        const DWORD launch_level = start == SERVICE_DISABLED ? ug_service_launch_protected(name) : 0;
+        if (launch_level != 0) {
+            line += L" (launch-protected, level " + std::to_wstring(launch_level) +
+                    L": the service manager refuses to change it, even for SYSTEM)";
+        }
+        out += line + L"\r\n";
     }
     reg_value nau = reg_read_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"NoAutoUpdate");
     reg_value auo = reg_read_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"AUOptions");
@@ -924,6 +1084,23 @@ static std::wstring status_report(bool compact, bool persian = false) {
     out += std::wstring(L"policy AUOptions: ") + (auo.exists ? std::to_wstring(auo.value) : L"absent") + L"\r\n";
     out += L"tasks: " + std::to_wstring(a.tasks_total - a.tasks_enabled) + L"/" +
            std::to_wstring(a.tasks_total) + L" disabled\r\n";
+    if (!compact) {
+        // The counters the window shows come from status.ini; print what that file
+        // says (and how old it is) whenever it disagrees with this measurement.
+        const published_counters published = read_published_counters();
+        if (published.present) {
+            const counter_view view =
+                evaluate_counters(published.total, published.stale, published.measured_at, ug_now_seconds());
+            long long age = ug_now_seconds() - published.measured_at;
+            if (age < 0) age = 0;
+            if (!view.fresh || published.disabled != a.tasks_total - a.tasks_enabled ||
+                published.total != a.tasks_total) {
+                out += L"published: tasks " + std::to_wstring(published.disabled) + L"/" +
+                       std::to_wstring(published.total) + L" (measured " + std::to_wstring(age) + L" s ago" +
+                       (view.fresh ? L"" : L", stale") + L")\r\n";
+            }
+        }
+    }
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (scm) {
         SC_HANDLE svc = OpenServiceW(scm, GUARD_SERVICE, SERVICE_QUERY_STATUS);
@@ -939,6 +1116,150 @@ static std::wstring status_report(bool compact, bool persian = false) {
         }
     }
     return out;
+}
+
+// ---------------------------------------------------------------- gate operations
+
+// True when the guard is installed and running, starting it when asked. The guard
+// is the only component that can change the SYSTEM-protected tasks, so both the
+// CLI and the window go through it whenever it is there.
+static bool guard_service_ready(bool start) {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    SC_HANDLE svc = OpenServiceW(scm, GUARD_SERVICE, SERVICE_QUERY_STATUS | SERVICE_START);
+    bool ready = false;
+    if (svc) {
+        SERVICE_STATUS st = {};
+        bool poll = true;
+        if (QueryServiceStatus(svc, &st) && st.dwCurrentState != SERVICE_RUNNING) {
+            if (!start) {
+                poll = false;
+            } else if (StartServiceW(svc, 0, nullptr) == FALSE &&
+                       GetLastError() != ERROR_SERVICE_ALREADY_RUNNING) {
+                // A disabled guard, or one the SCM refused to start, is not going to
+                // answer: return at once instead of polling for the whole window.
+                poll = false;
+            }
+        }
+        if (poll) {
+            for (DWORD waited = 0;; waited += 200) {
+                if (QueryServiceStatus(svc, &st) && st.dwCurrentState == SERVICE_RUNNING) {
+                    ready = true;
+                    break;
+                }
+                if (!start || waited >= k_guard_start_wait_ms) break;
+                Sleep(200);
+            }
+        }
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+    return ready;
+}
+
+// Rings the guard's doorbell. The request file is what authorises the work, so a
+// failure here only costs latency.
+static bool guard_wake() {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    SC_HANDLE svc = OpenServiceW(scm, GUARD_SERVICE, SERVICE_USER_DEFINED_CONTROL);
+    bool ok = false;
+    if (svc) {
+        SERVICE_STATUS st = {};
+        ok = ControlService(svc, UG_SVC_CONTROL_RESTORE, &st) != FALSE;
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+    return ok;
+}
+
+#ifdef UPDATEGATE_HARNESS
+// Harness build only: replaces guard_wake() so a test never opens the live service.
+static bool (*g_harness_nudge)() = nullptr;
+#endif
+
+static bool nudge_guard() {
+#ifdef UPDATEGATE_HARNESS
+    if (g_harness_nudge) return g_harness_nudge();
+#endif
+    return guard_wake();
+}
+
+// Guard side of the handshake: consume restore.req if one is pending. Returns true
+// when a request was handled, so the caller can skip enforcement for that tick.
+// The two ACL facts are computed here, where the state-folder policy lives.
+static ug_request_state read_pending_request(ug_restore_request& req, std::wstring& why) {
+    const std::wstring path = data_path(UG_REQUEST_FILE);
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return UG_REQUEST_NONE;
+    std::wstring text;
+    if (!ug_read_request_text(g_data_dir, text, why)) return UG_REQUEST_REJECTED;
+    const bool dir_locked = ug_dir_acl_is_locked(g_data_dir);
+    const bool file_admin_only = ug_file_is_admin_only(path, why);
+    const ug_request_state state = ug_check_request(text, dir_locked, file_admin_only, ug_now_seconds(), req, why);
+    return state;
+}
+
+// App side: writes the request only if the file the caller created is one no
+// unprivileged principal can write to. A request that cannot be authenticated that
+// way is deleted instead of being left for the guard to refuse.
+static bool write_pending_request(const ug_restore_request& req, std::wstring& why) {
+    const std::wstring path = data_path(UG_REQUEST_FILE);
+    if (!ug_write_file_text(path, ug_request_text(req), &why)) return false;
+    std::wstring acl_why;
+    if (!ug_file_is_admin_only(path, acl_why)) {
+        DeleteFileW(path.c_str());
+        why = L"the request file is not administrator-only: " + acl_why;
+        return false;
+    }
+    return true;
+}
+
+// One gate operation for the CLI and both window buttons. With the guard installed
+// and reachable the work runs there, as SYSTEM, and this call returns the guard's
+// verdict; otherwise the operation runs in this process and says what an
+// administrator token cannot change. Returns the process exit code.
+static int gate_op(bool allow, op_result& r) {
+    r = op_result();
+    std::wstring why_here;
+    if (guard_service_ready(true)) {
+        ug_restore_request req;
+        req.id = ug_new_request_id();
+        req.allow = allow;
+        req.created = ug_now_seconds();
+        req.expires = req.created + UG_HANDSHAKE_TTL_S;
+        std::wstring why;
+        if (write_pending_request(req, why)) {
+            nudge_guard();
+            ug_restore_ack ack;
+            if (ug_wait_for_ack(g_data_dir, req, k_handshake_timeout_ms, 250, ack, why)) {
+                r.ok = ack.status == L"ok";
+                r.summary = L"mode: " + ack.mode;
+                r.note(r.summary);
+                r.note(L"applied by the guard service, as SYSTEM");
+                for (const auto& note : ack.notes) r.notes.push_back(note);
+                if (!r.ok) {
+                    r.failures.push_back(L"the guard reported: " + ack.status);
+                    r.note(r.failures.back());
+                }
+                return ug_ack_exit_code(ack);
+            }
+            // The request is left in place: the guard may still be working on it, and
+            // removing it would turn a slow restore into a half-done one.
+            r.fail(L"the guard service did not publish a verdict within 30 s; run --status before retrying");
+            return UG_EXIT_NO_VERDICT;
+        }
+        why_here = L"the guard service could not be asked (" + why + L")";
+    } else {
+        why_here = L"the guard service is not installed or not running";
+    }
+    // No guard: do what an administrator can do here, and name what is out of reach.
+    op_result local = allow ? apply_allow() : apply_block();
+    local.notes.push_back(why_here +
+                          L"; this operation ran as an administrator. Tasks Windows protects from "
+                          L"administrators and launch-protected services can only be changed by the guard "
+                          L"service, so install it (--install-guard) for a complete restore");
+    r = local;
+    return r.ok ? UG_EXIT_OK : UG_EXIT_INCOMPLETE;
 }
 
 // ---------------------------------------------------------------- service
@@ -965,7 +1286,77 @@ static DWORD WINAPI svc_control(DWORD control, DWORD, void*, void*) {
         if (g_svc_status) SetServiceStatus(g_svc_status, &current);
         return NO_ERROR;
     }
+    if (control == UG_SVC_CONTROL_RESTORE) {
+        if (g_svc_wake) SetEvent(g_svc_wake);
+        return NO_ERROR;
+    }
     return ERROR_CALL_NOT_IMPLEMENTED;
+}
+
+// The restore itself, called from the service loop. A harness build can replace it
+// so the handshake can be exercised without changing services or tasks.
+#ifdef UPDATEGATE_HARNESS
+static op_result (*g_harness_gate_op)(bool allow) = nullptr;
+#endif
+static op_result svc_gate_op(bool allow) {
+#ifdef UPDATEGATE_HARNESS
+    if (g_harness_gate_op) return g_harness_gate_op(allow);
+#endif
+    return allow ? apply_allow() : apply_block();
+}
+
+static bool svc_process_restore_request() {
+    const std::wstring path = data_path(UG_REQUEST_FILE);
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    if (g_svc_stop) return false;
+
+    ug_restore_request req;
+    std::wstring why;
+    const ug_request_state state = read_pending_request(req, why);
+    if (state == UG_REQUEST_NONE) return false;
+
+    if (state == UG_REQUEST_REJECTED) {
+        // Answer a request that names itself, so the caller gets a verdict instead
+        // of a timeout, then remove it: a refused request must not linger and be
+        // retried on the next tick.
+        wchar_t buf[256];
+        swprintf_s(buf, L"guard: refused a restore request (%.120s)", why.c_str());
+        log_line(buf);
+        if (!req.id.empty()) {
+            ug_restore_ack ack;
+            ack.id = req.id;
+            ack.status = L"rejected";
+            ack.mode = mode_text(read_mode());
+            ack.finished = ug_now_seconds();
+            ack.notes.push_back(L"the guard refused the request: " + why);
+            std::wstring write_why;
+            if (!ug_write_ack(g_data_dir, ack, write_why)) log_line(L"guard: cannot write the verdict");
+        }
+        // Delete by id so a newer request written in the meantime survives; a request
+        // that could not be parsed at all is garbage and is removed outright.
+        if (!ug_remove_request(g_data_dir, req.id)) {
+            if (req.id.empty()) DeleteFileW(path.c_str());
+        }
+        return true;
+    }
+
+    wchar_t buf[160];
+    swprintf_s(buf, L"guard: restore request %s accepted", req.allow ? L"allow" : L"block");
+    log_line(buf);
+    op_result r = svc_gate_op(req.allow);
+    ug_restore_ack ack;
+    ack.id = req.id;
+    ack.status = r.ok ? L"ok" : L"partial";
+    ack.mode = mode_text(read_mode());
+    ack.finished = ug_now_seconds();
+    ack.notes = r.notes;
+    std::wstring write_why;
+    if (!ug_write_ack(g_data_dir, ack, write_why)) {
+        log_line(L"guard: cannot write the verdict");
+    }
+    ug_remove_request(g_data_dir, req.id);
+    log_line(r.ok ? L"guard: restore request finished" : L"guard: restore request finished incomplete");
+    return true;
 }
 
 static void WINAPI svc_main(DWORD, LPWSTR*) {
@@ -975,16 +1366,29 @@ static void WINAPI svc_main(DWORD, LPWSTR*) {
     svc_report(SERVICE_RUNNING);
     log_line(L"guard service started");
     g_svc_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_svc_wake = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    // Publish a measurement this process took itself, so status.ini never starts a
+    // session with counters from an earlier run that this process cannot stand behind.
+    // A failed measurement is published as stale rather than as a fresh 0/0.
+    refresh_task_counters();
+    write_status_file();
+    ULONGLONG next_enforce = 0;
     int tick = 0;
     while (!g_svc_stop) {
-        if (mode_blocked()) {
+        HANDLE waits[2] = {g_svc_event, g_svc_wake};
+        const DWORD wait = WaitForMultipleObjects(2, waits, FALSE, k_idle_poll_ms);
+        if (g_svc_stop) break;
+        if (wait == WAIT_OBJECT_0 + 1) ResetEvent(g_svc_wake);
+        if (svc_process_restore_request()) continue;
+        const ULONGLONG now = GetTickCount64();
+        if (mode_blocked() && now >= next_enforce) {
             enforce_quiet(tick % 10 == 0);
             tick++;
+            next_enforce = now + k_enforce_interval_ms;
         }
-        if (!g_svc_event) { Sleep(30000); continue; }
-        if (WaitForSingleObject(g_svc_event, 30000) == WAIT_OBJECT_0) break;
     }
     if (g_svc_event) CloseHandle(g_svc_event);
+    if (g_svc_wake) CloseHandle(g_svc_wake);
     log_line(L"guard service stopped");
     svc_report(SERVICE_STOPPED);
 }
@@ -996,19 +1400,6 @@ static int run_as_service() {
 }
 
 // ---------------------------------------------------------------- guard install
-
-static bool set_service_recovery(SC_HANDLE svc) {
-    SC_ACTION actions[3] = {
-        {SC_ACTION_RESTART, 5000},
-        {SC_ACTION_RESTART, 60000},
-        {SC_ACTION_RESTART, 300000},
-    };
-    SERVICE_FAILURE_ACTIONSW failure = {};
-    failure.dwResetPeriod = 24 * 60 * 60;
-    failure.lpsaActions = actions;
-    failure.cActions = (DWORD)(sizeof(actions) / sizeof(actions[0]));
-    return ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS, &failure) != FALSE;
-}
 
 static op_result guard_install() {
     op_result r;
@@ -1063,12 +1454,26 @@ static op_result guard_install() {
     if (svc) {
         SERVICE_DESCRIPTIONW desc = {L"Keeps the Windows Update gate closed while UpdateGate is set to block."};
         ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc);
-        const bool recovery = set_service_recovery(svc);
+        // Same registration function as the installer, and the same verification:
+        // the recovery actions matter only if the SCM actually holds them.
+        const bool recovery = ug_set_service_recovery(svc);
         if (!recovery) last_error = GetLastError();
+        std::wstring recovery_why;
+        const bool recovery_ok = recovery && ug_verify_service_recovery(svc, &recovery_why);
+        if (!recovery_ok) {
+            if (recovery_why.empty()) {
+                recovery_why = recovery ? L"the actions were not readable back" : L"ChangeServiceConfig2 failed";
+            }
+            if (recovery && !last_error) last_error = ERROR_INVALID_DATA;
+        }
         const bool started = StartServiceW(svc, 0, nullptr) != FALSE ||
                              GetLastError() == ERROR_SERVICE_ALREADY_RUNNING;
         if (!started) last_error = GetLastError();
-        ok = configured && recovery && started;
+        ok = configured && recovery_ok && started;
+        if (!recovery_ok) {
+            log_line(L"guard service: recovery actions were not registered");
+            r.note(L"guard service: recovery actions could not be verified: " + recovery_why);
+        }
         CloseServiceHandle(svc);
     }
     CloseServiceHandle(scm);
@@ -1157,6 +1562,10 @@ struct model {
     svc_state wu, uso, medic;
     int tasks_disabled = 0;
     int tasks_total = 0;
+    long long tasks_measured_at = 0;
+    bool tasks_stale = true;      // status.ini says the numbers are not a measurement
+    bool tasks_fresh = false;     // ...and the measurement is recent enough to show as current
+    bool medic_protected = false; // WaaSMedicSvc is launch-protected, so it stays disabled
     bool guard_installed = false;
     bool guard_running = false;
     bool has_result = false;
@@ -1222,12 +1631,6 @@ static void dot(Graphics& g, float x, float y, float radius, const Color& color)
     g.FillEllipse(&brush, S(x) - S(radius), S(y) - S(radius), S(radius * 2), S(radius * 2));
 }
 
-static Color service_dot(const svc_state& s) {
-    if (!s.ok) return k_dim;
-    return s.start == SERVICE_DISABLED ? k_red : k_green;
-}
-
-
 static std::wstring last_successful_update() {
     std::wstring out;
     HKEY key = nullptr;
@@ -1244,6 +1647,10 @@ static std::wstring last_successful_update() {
     return out;
 }
 
+// The window does not enumerate tasks on every repaint (one full schtasks pass took
+// ~1.8 s on the machine this was measured on), so it shows the counters the guard
+// or the last operation published, together with their age (see evaluate_counters).
+
 static void read_model(model& m) {
     m.intent = read_mode();
     m.wu.start = 0; m.wu.state = 0;
@@ -1252,6 +1659,8 @@ static void read_model(model& m) {
     m.medic.ok = service_start_type(L"WaaSMedicSvc", m.medic.start) && service_state(L"WaaSMedicSvc", m.medic.state);
     m.tasks_disabled = 0;
     m.tasks_total = 0;
+    m.tasks_measured_at = 0;
+    m.tasks_stale = true;
     {
         std::wstring st = read_text(data_path(L"status.ini"));
         size_t pos = 0;
@@ -1262,17 +1671,29 @@ static void read_model(model& m) {
             pos = eol + 1;
             if (line.rfind(L"tasks_disabled=", 0) == 0) m.tasks_disabled = _wtoi(line.c_str() + 15);
             else if (line.rfind(L"tasks_total=", 0) == 0) m.tasks_total = _wtoi(line.c_str() + 12);
+            else if (line.rfind(L"tasks_measured_at=", 0) == 0) m.tasks_measured_at = _wtoi64(line.c_str() + 18);
+            else if (line.rfind(L"tasks_stale=", 0) == 0) m.tasks_stale = _wtoi(line.c_str() + 12) != 0;
         }
     }
+    const counter_view counters =
+        evaluate_counters(m.tasks_total, m.tasks_stale, m.tasks_measured_at, ug_now_seconds());
+    m.tasks_fresh = counters.fresh;
+    // Beyond the usable window the counters no longer decide what the machine is doing.
+    const bool counters_usable = counters.usable;
     bool services_known = m.wu.ok && m.uso.ok && m.medic.ok;
     bool all_disabled = services_known && m.wu.start == SERVICE_DISABLED &&
                         m.uso.start == SERVICE_DISABLED && m.medic.start == SERVICE_DISABLED;
-    bool any_disabled = (m.wu.ok && m.wu.start == SERVICE_DISABLED) ||
-                        (m.uso.ok && m.uso.start == SERVICE_DISABLED) ||
-                        (m.medic.ok && m.medic.start == SERVICE_DISABLED);
-    bool tasks_all_disabled = m.tasks_total > 0 && m.tasks_disabled == m.tasks_total;
+    // A launch-protected service cannot be re-enabled by anybody but Windows itself,
+    // so its disabled state does not make the gate "partial" once everything else is
+    // restored; it is reported on its own row instead.
+    m.medic_protected = m.medic.ok && m.medic.start == SERVICE_DISABLED &&
+                        ug_service_launch_protected(L"WaaSMedicSvc") != 0;
+    const bool any_restorable_disabled = (m.wu.ok && m.wu.start == SERVICE_DISABLED) ||
+                                         (m.uso.ok && m.uso.start == SERVICE_DISABLED) ||
+                                         (m.medic.ok && m.medic.start == SERVICE_DISABLED && !m.medic_protected);
+    bool tasks_all_disabled = counters_usable && m.tasks_disabled == m.tasks_total;
     if (all_disabled && tasks_all_disabled) m.mode = gate_mode::blocked;
-    else if (services_known && !any_disabled && m.intent == gate_mode::allowed) m.mode = gate_mode::allowed;
+    else if (services_known && !any_restorable_disabled && m.intent == gate_mode::allowed) m.mode = gate_mode::allowed;
     else m.mode = gate_mode::partial;
     if (!m.has_result) {
         m.notes.clear();
@@ -1280,9 +1701,12 @@ static void read_model(model& m) {
             m.notes = read_mode_reasons();
             if (m.notes.empty()) {
                 if (!services_known) m.notes.push_back(L"service state could not be read");
-                if (any_disabled && !all_disabled) m.notes.push_back(L"only some update services are disabled");
-                if (m.tasks_total > 0 && m.tasks_disabled < m.tasks_total)
-                    m.notes.push_back(L"some tracked update tasks are still enabled");
+                if (any_restorable_disabled && !all_disabled) m.notes.push_back(L"only some update services are disabled");
+                if (m.tasks_total == 0) m.notes.push_back(L"the task counters were never measured");
+                else if (!counters_usable) m.notes.push_back(L"the task counters are stale; run --status to measure them");
+                else if (m.tasks_disabled < m.tasks_total) m.notes.push_back(L"some tracked update tasks are still enabled");
+                if (m.medic_protected && m.intent == gate_mode::allowed)
+                    m.notes.push_back(L"WaaSMedicSvc is launch-protected and stays disabled; Windows Update works without it");
             }
         }
     }
@@ -1321,11 +1745,13 @@ struct hit {
 };
 
 static std::wstring signature(const model& m) {
-    wchar_t buf[192];
-    swprintf_s(buf, L"%d|%u|%u|%u|%d|%d|%d|%d|%s|%d|%d",
+    wchar_t buf[256];
+    const long long age_min = m.tasks_measured_at > 0 ? (ug_now_seconds() - m.tasks_measured_at) / 60 : -1;
+    swprintf_s(buf, L"%d|%u|%u|%u|%d|%d|%d|%d|%s|%d|%d|%d|%d|%lld",
                (int)m.mode, m.wu.start, m.uso.start, m.medic.start,
                m.tasks_disabled, m.tasks_total, m.guard_installed ? 1 : 0, m.guard_running ? 1 : 0,
-               m.clock.c_str(), m.wu.ok ? 1 : 0, (int)m.notes.size());
+               m.clock.c_str(), m.wu.ok ? 1 : 0, (int)m.notes.size(), m.tasks_stale ? 1 : 0,
+               m.medic_protected ? 1 : 0, age_min);
     return buf;
 }
 
@@ -1395,14 +1821,35 @@ static void draw(Graphics& g, float w, const model& m, int hover) {
     };
     for (int i = 0; i < 3; i++) {
         float y = 282.0f + (float)i * 30.0f;
-        dot(g, pad + 24, y + 8, 5, service_dot(*rows[i].st));
-        label(g, rows[i].fa, R(pad + 40, y, 260, 20), 13, k_text, false, true, StringAlignmentFar);
         bool enabled = rows[i].st->ok && rows[i].st->start != SERVICE_DISABLED;
-        label(g, enabled ? L"فعال" : L"غیرفعال", R(pad + card_w - 130, y, 100, 20), 12,
-              enabled ? k_green : k_red, false, true, StringAlignmentFar);
+        // A launch-protected service that Windows refuses to re-enable is shown as a
+        // limitation, not as a red "off" that contradicts an open gate.
+        const bool exempt = !enabled && rows[i].st->ok && rows[i].st == &m.medic && m.medic_protected;
+        dot(g, pad + 24, y + 8, 5,
+            !rows[i].st->ok ? k_dim : enabled ? k_green : exempt ? k_amber : k_red);
+        label(g, rows[i].fa, R(pad + 40, y, 260, 20), 13, k_text, false, true, StringAlignmentFar);
+        const wchar_t* row_text = enabled ? L"فعال" : exempt ? L"غیرفعال (محافظت‌شده)" : L"غیرفعال";
+        label(g, row_text, R(pad + card_w - 190, y, 160, 20), 12, enabled ? k_green : exempt ? k_amber : k_red,
+              false, true, StringAlignmentFar);
     }
-    std::wstring tasks = std::to_wstring(m.tasks_disabled) + L" تسک زمان‌بندی غیرفعال شده";
-    label(g, tasks, R(pad + 24, 372, card_w - 48, 18), 11, k_sub, false, true);
+    std::wstring tasks;
+    if (m.tasks_total > 0) {
+        tasks = std::to_wstring(m.tasks_disabled) + L" از " + std::to_wstring(m.tasks_total) + L" تسک غیرفعال";
+        if (m.tasks_fresh) {
+            long long minutes = 0;
+            if (m.tasks_measured_at > 0) {
+                minutes = (ug_now_seconds() - m.tasks_measured_at) / 60;
+                if (minutes < 0) minutes = 0;
+            }
+            tasks += minutes <= 0 ? L" — همین حالا سنجیده شد"
+                                  : L" — سنجیده‌شده " + std::to_wstring(minutes) + L" دقیقه پیش";
+        } else {
+            tasks += L" — این آمار کهنه است";
+        }
+    } else {
+        tasks = L"آمار تسک‌ها هنوز خوانده نشده است";
+    }
+    label(g, tasks, R(pad + 24, 372, card_w - 48, 18), 11, m.tasks_fresh ? k_sub : k_amber, false, true);
 
     RectF guard_btn = R(geo.install.X, geo.install.Y, geo.install.Width, geo.install.Height);
     fill_round(g, guard_btn, 8 * g_scale, hover == 6 ? k_card_alt : k_bg, k_border);
@@ -1461,6 +1908,12 @@ static void record_result(const op_result& r) {
     g_model.last_ok = r.ok;
     g_model.notes.clear();
     if (!r.summary.empty()) g_model.notes.push_back(r.summary);
+    // A documented exception (a launch-protected service that stays disabled) is
+    // part of the result even when the operation succeeded, so the card must show it.
+    for (const auto& exception : r.exceptions) {
+        if (g_model.notes.size() >= 4) break;
+        g_model.notes.push_back(exception);
+    }
     if (!r.ok) {
         for (const auto& failure : r.failures) {
             if (g_model.notes.size() >= 4) break;
@@ -1581,8 +2034,11 @@ static LRESULT WINAPI ui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_LBUTTONUP: {
         int id = hit_test_at(hwnd, lp);
-        if (id == 1) record_result(apply_block());
-        else if (id == 2) record_result(apply_allow());
+        if (id == 1 || id == 2) {
+            op_result r;
+            gate_op(id == 2, r);
+            record_result(r);
+        }
         else if (id == 6) record_result(g_model.guard_installed ? guard_remove() : guard_install());
         ui::read_model(g_model);
         g_sig = ui::signature(g_model);
@@ -1703,17 +2159,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
 
     if (arg == L"--svc") return run_as_service();
     if (arg == L"--status") { out(status_report(false)); return 0; }
-    if (arg == L"--block") {
-        op_result r = apply_block();
+    if (arg == L"--block" || arg == L"--allow") {
+        op_result r;
+        const int code = gate_op(arg == L"--allow", r);
         for (const auto& n : r.notes) out(n + L"\r\n");
         out(status_report(true));
-        return r.ok ? 0 : 1;
-    }
-    if (arg == L"--allow") {
-        op_result r = apply_allow();
-        for (const auto& n : r.notes) out(n + L"\r\n");
-        out(status_report(true));
-        return r.ok ? 0 : 1;
+        return code;
     }
     if (arg == L"--install-guard") {
         op_result r = guard_install();

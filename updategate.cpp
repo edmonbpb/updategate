@@ -838,14 +838,30 @@ static std::wstring signature(const model& m) {
     return buf;
 }
 
-static void draw(Graphics& g, float w, float h, const model& m, int hover) {
+struct geometry {
+    RectF block, allow, install, remove;
+};
+
+static geometry layout(float w) {
+    float pad = 28;
+    float card_w = w - pad * 2;
+    float half = (card_w - 14) / 2;
+    geometry geo;
+    geo.block = RectF(pad, 196, half, 58);
+    geo.allow = RectF(pad + half + 14, 196, half, 58);
+    geo.install = RectF(pad, 414, 180, 32);
+    geo.remove = geo.install;
+    return geo;
+}
+
+static void draw(Graphics& g, float w, const model& m, int hover) {
     g.Clear(k_bg);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
 
     float pad = 28;
     float card_w = w - pad * 2;
-    bool wu_blocked = m.wu.ok && m.wu.start == SERVICE_DISABLED;
+    geometry geo = layout(w);
     bool locked = m.blocked;
 
     label(g, L"UpdateGate", R(pad, 14, 300, 36), 25, k_text, true);
@@ -860,9 +876,8 @@ static void draw(Graphics& g, float w, float h, const model& m, int hover) {
                      : L"ویندوز می‌تواند به‌روزرسانی نصب کند. برای بستن، دکمه‌ی قرمز را بزن.",
           R(pad + 24, 140, card_w - 48, 20), 12, k_sub, false, true);
 
-    float half = (card_w - 14) / 2;
-    auto button = [&](float x, float y, float w_, float h_, const std::wstring& text, const Color& fill, int id) {
-        RectF r = R(x, y, w_, h_);
+    auto button = [&](const RectF& lr, const std::wstring& text, const Color& fill, int id) {
+        RectF r = R(lr.X, lr.Y, lr.Width, lr.Height);
         Color c = fill;
         if (hover == id)
             c = Color(min(255, fill.GetR() + 20), min(255, fill.GetG() + 20), min(255, fill.GetB() + 20));
@@ -870,8 +885,8 @@ static void draw(Graphics& g, float w, float h, const model& m, int hover) {
         label(g, text, RectF(r.X, r.Y + S(14), r.Width, S(30)), 15, Color(255, 255, 255), true, true,
               StringAlignmentCenter);
     };
-    button(pad, 196, half, 58, L"غیرفعال کردن آپدیت‌ها", k_red, 1);
-    button(pad + half + 14, 196, half, 58, L"فعال کردن آپدیت‌ها", k_green, 2);
+    button(geo.block, L"غیرفعال کردن آپدیت‌ها", k_red, 1);
+    button(geo.allow, L"فعال کردن آپدیت‌ها", k_green, 2);
 
     RectF list = R(pad, 270, card_w, 128);
     fill_round(g, list, 12 * g_scale, k_card, k_border);
@@ -892,7 +907,7 @@ static void draw(Graphics& g, float w, float h, const model& m, int hover) {
     std::wstring tasks = std::to_wstring(m.tasks_disabled) + L" تسک زمان‌بندی غیرفعال شده";
     label(g, tasks, R(pad + 24, 372, card_w - 48, 18), 11, k_sub, false, true);
 
-    RectF guard_btn = R(pad, 414, 180, 32);
+    RectF guard_btn = R(geo.install.X, geo.install.Y, geo.install.Width, geo.install.Height);
     fill_round(g, guard_btn, 8 * g_scale, hover == 6 ? k_card_alt : k_bg, k_border);
     label(g, m.guard_installed ? L"حذف سرویس نگهبان" : L"نصب سرویس نگهبان",
           RectF(guard_btn.X, guard_btn.Y + S(6), guard_btn.Width, S(18)), 11, k_sub, false, true,
@@ -906,22 +921,6 @@ static void draw(Graphics& g, float w, float h, const model& m, int hover) {
     fill_round(g, log_card, 10 * g_scale, k_card, Color(0, 0, 0, 0));
     std::wstring tail = m.last_log;
     label(g, tail.empty() ? L"رویدادی ثبت نشده" : tail, R(pad + 14, 470, card_w - 28, 18), 11, k_dim_a, false);
-}
-
-struct geometry {
-    RectF block, allow, install, remove;
-};
-
-static geometry layout(const model& m) {
-    float pad = 28;
-    float card_w = 720 - pad * 2;
-    float half = (card_w - 14) / 2;
-    geometry geo;
-    geo.block = R(pad, 196, half, 58);
-    geo.allow = R(pad + half + 14, 196, half, 58);
-    geo.install = R(pad, 414, 180, 32);
-    geo.remove = geo.install;
-    return geo;
 }
 
 static int hit_test(const geometry& geo, float x, float y) {
@@ -1006,6 +1005,14 @@ static void tray_menu(HWND hwnd) {
     }
 }
 
+static int hit_test_at(HWND hwnd, LPARAM lp) {
+    RECT client = {};
+    GetClientRect(hwnd, &client);
+    float x = (float)GET_X_LPARAM(lp) / g_scale;
+    float y = (float)GET_Y_LPARAM(lp) / g_scale;
+    return ui::hit_test(ui::layout((float)client.right / g_scale), x, y);
+}
+
 static LRESULT WINAPI ui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE:
@@ -1030,13 +1037,12 @@ static LRESULT WINAPI ui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RECT client = {};
         GetClientRect(hwnd, &client);
         Graphics g(dc);
-        ui::draw(g, (float)client.right / g_scale, (float)client.bottom / g_scale, g_model, g_hover);
+        ui::draw(g, (float)client.right / g_scale, g_model, g_hover);
         EndPaint(hwnd, &ps);
         return 0;
     }
     case WM_MOUSEMOVE: {
-        float x = (float)GET_X_LPARAM(lp) / g_scale, y = (float)GET_Y_LPARAM(lp) / g_scale;
-        int id = ui::hit_test(ui::layout(g_model), x, y);
+        int id = hit_test_at(hwnd, lp);
         if (id != g_hover) {
             g_hover = id;
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -1044,8 +1050,7 @@ static LRESULT WINAPI ui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_LBUTTONUP: {
-        float x = (float)GET_X_LPARAM(lp) / g_scale, y = (float)GET_Y_LPARAM(lp) / g_scale;
-        int id = ui::hit_test(ui::layout(g_model), x, y);
+        int id = hit_test_at(hwnd, lp);
         if (id == 1) { apply_block(); }
         else if (id == 2) { apply_allow(); }
         else if (id == 6) {
@@ -1063,6 +1068,14 @@ static LRESULT WINAPI ui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SHOW_APP:
         restore_from_tray(hwnd);
         return 0;
+    case WM_DPICHANGED: {
+        g_scale = (float)LOWORD(wp) / 96.0f;
+        const RECT* suggested = reinterpret_cast<const RECT*>(lp);
+        SetWindowPos(hwnd, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
+                     suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
     case WM_CLOSE:
         hide_to_tray(hwnd);
         return 0;

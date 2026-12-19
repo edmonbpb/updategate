@@ -391,7 +391,7 @@ static void label(Graphics& g, const std::wstring& text, const RectF& r, float s
 static RectF card_rect(float w) { return R(24, 78, w - 48, 272); }
 static float inner_x(float w) { return 24 + 22; }
 static float inner_w(float w) { return (w - 48) - 44; }
-static RectF chk_rect(float w, int i) { return R(24 + (w - 48) - 44, 172 + i * 46, 22, 22); }
+static RectF chk_rect(float w, int i) { return RectF(24 + (w - 48) - 44, 172 + i * 46, 22, 22); }
 
 static void draw_checkbox(Graphics& g, const RectF& r, bool on) {
     fill_round(g, r, 6 * g_scale, on ? k_green : k_card_alt, on ? Color(0, 0, 0, 0) : k_border);
@@ -465,8 +465,8 @@ static void paint(HWND hwnd, HDC dc) {
         bool vals[3] = {opt_shortcut, opt_service, opt_run};
         for (int i = 0; i < 3; i++) {
             RectF c = chk_rect(w, i);
-            draw_checkbox(g, c, vals[i]);
-            label(g, rows[i], R(x, c.Y - S(1), cw - 34, 26), 13, k_text, false, true, StringAlignmentFar);
+            draw_checkbox(g, R(c.X, c.Y, c.Width, c.Height), vals[i]);
+            label(g, rows[i], R(x, c.Y - 1, cw - 34, 26), 13, k_text, false, true, StringAlignmentFar);
         }
     } else if (g_page == PAGE_BUSY) {
         label(g, g_step, R(x, 120, cw, 30), 16, k_text, true, true, StringAlignmentFar);
@@ -591,21 +591,21 @@ static int hit_test(float w, float x, float y) {
     auto in = [&](const RectF& r) { return x >= r.X && x <= r.GetRight() && y >= r.Y && y <= r.GetBottom(); };
     float bw = 150, bh = 44, by = 378;
     if (g_page != PAGE_BUSY) {
-        if (in(R(24, by, bw, bh))) {
+        if (in(RectF(24, by, bw, bh))) {
             if (g_page == PAGE_WELCOME) return installed() ? ID_REMOVE : ID_NEXT;
             if (g_page == PAGE_DONE) return ID_FINISH;
             return ID_NEXT;
         }
-        if (g_page != PAGE_DONE && in(R(24 + bw + 12, by, bw, bh))) return ID_CANCEL;
+        if (g_page != PAGE_DONE && in(RectF(24 + bw + 12, by, bw, bh))) return ID_CANCEL;
     }
     if (g_page == PAGE_PATH) {
         float cw = inner_w(w);
-        if (in(R(inner_x(w) + cw - 150 - 10, 196 + 9, 150, 36))) return ID_BROWSE;
+        if (in(RectF(inner_x(w) + cw - 150 - 10, 196 + 9, 150, 36))) return ID_BROWSE;
     }
     if (g_page == PAGE_OPTIONS) {
         for (int i = 0; i < 3; i++) {
             RectF c = chk_rect(w, i);
-            RectF row = R(inner_x(w), c.Y - S(6), inner_w(w), S(34));
+            RectF row(inner_x(w), c.Y - 6, inner_w(w), 34);
             if (in(row)) return ID_CHK_SHORTCUT + i;
         }
     }
@@ -620,6 +620,14 @@ static LRESULT WINAPI proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HDC dc = BeginPaint(hwnd, &ps);
         paint(hwnd, dc);
         EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        g_scale = (float)LOWORD(wp) / 96.0f;
+        const RECT* suggested = reinterpret_cast<const RECT*>(lp);
+        SetWindowPos(hwnd, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
+                     suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
     case WM_MOUSEMOVE: {

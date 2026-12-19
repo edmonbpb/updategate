@@ -5,22 +5,55 @@ All notable changes to UpdateGate are documented here. Versions come from
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-19
+
+Everything `--allow` could not do with an administrator token now runs in the SYSTEM guard, and the
+app says what Windows still refuses.
+
+### Added
+
+- Restore handshake between the elevated app and the SYSTEM guard (`restore_handshake.h`):
+  `--block` / `--allow` write `restore.req` with an id, the operation and a five-minute expiry into
+  the locked state folder, ring a user-defined service control, and wait up to 30 s for
+  `restore.ack`; the guard re-checks that the folder and the request file are administrator-only and
+  that the request is fresh and well formed, performs the restore as SYSTEM, publishes the verdict
+  and deletes the request. Exit codes: `0` applied and verified, `1` something was refused and named
+  in the notes, `3` no verdict within 30 s (the request stays for the guard), `4` the guard refused
+  the request. Without a guard the operation still runs in-process and names what an administrator
+  cannot change.
+- `servicecfg.h` holds the guard's recovery actions and the launch-protection query, so
+  `UpdateGateSetup.exe` and `--install-guard` register and verify the same failure block.
+- `status.ini` carries `tasks_measured_at` and `tasks_stale`, and the window and `--status` show the
+  age of the task counters instead of presenting them as current.
+
+### Changed
+
+- `--allow` completes: the restore runs in the guard as SYSTEM, so the eight
+  `\Microsoft\Windows\UpdateOrchestrator\` and `\Microsoft\Windows\WaaSMedic\` tasks that refuse
+  an administrator token are re-enabled, and the mode reads `allowed` when everything restorable is
+  restored.
+- A guard pass that did not measure the tasks publishes the last measurement with its timestamp
+  marked stale instead of overwriting a fresher one with its own older in-memory counters (observed
+  in 1.1.0: `status.ini` said 23/23 while 19 tasks were disabled).
+- `UpdateGateSetup.exe --install` registers the guard's restart-on-failure recovery actions, which
+  1.1.0 left unset until `--install-guard` was run.
+
+### Known limitation
+
+- `WaaSMedicSvc` carries `LaunchProtected=2` and refuses `ChangeServiceConfig` even for SYSTEM, so
+  it stays at `START_TYPE 4` after `--allow`. It is reported as `exception: service WaaSMedicSvc is
+  launch-protected (level 2)`, counted in `services_exempt` so a fully restored machine still reads
+  `allowed`, and never written through the registry behind the SCM. Windows Update works without the
+  repair service.
+
+## [1.1.0] - 2026-12-19
+
 ### Added
 
 - `SHA256SUMS` in CI and in releases, with verification steps in both READMEs.
 - `CHANGELOG.md` and `SECURITY.md`.
 - "What this actually changes" and "Known limitations" sections in both READMEs, based on measured
   behaviour rather than intent.
-- A restore handshake between the elevated app and the SYSTEM guard (`restore_handshake.h`):
-  `--block` / `--allow` write `restore.req` with an id and a five-minute expiry, ring a
-  user-defined service control, and wait for `restore.ack`; the guard validates the request (locked
-  state folder, administrator-only file, fresh, well formed), performs the restore as SYSTEM and
-  publishes the verdict. Exit codes: 0 applied and verified, 1 something was refused, 3 no verdict
-  within 30 s, 4 the guard refused the request.
-- `servicecfg.h` holds the guard's recovery actions and the launch-protection query, so the
-  installer and `--install-guard` register and verify the same block.
-- `status.ini` carries `tasks_measured_at` and `tasks_stale`, and the window shows the age of the
-  task counters instead of presenting them as current.
 
 ### Changed
 
@@ -49,16 +82,7 @@ All notable changes to UpdateGate are documented here. Versions come from
 - Tracked tasks now include `\Microsoft\Windows\InstallService\`; task counts are unique task
   names, not `schtasks` rows, and the guard enumerates them once per pass.
 - Service start types are changed through the service manager only and verified with
-  `QueryServiceConfigW`; the guard registers restart-on-failure recovery actions — and so does the
-  installer now, which 1.1.0 forgot.
-- `--allow` no longer fails on the items Windows keeps from an administrator token: the restore
-  runs in the guard as SYSTEM, and a launch-protected service (`WaaSMedicSvc`) that refuses
-  `ChangeServiceConfig` even for SYSTEM is reported as a documented exception instead of being
-  retried or written into the registry behind the SCM. The mode is `allowed` when everything
-  restorable is restored.
-- A guard pass that did not measure the tasks publishes the last measurement with its timestamp
-  marked stale instead of overwriting a fresher one with its own older in-memory counters (observed
-  in 1.1.0: `status.ini` said 23/23 while 19 tasks were disabled).
+  `QueryServiceConfigW`; the guard registers restart-on-failure recovery actions.
 - Local privilege boundary: the install folder must be Administrators-only before the guard service
   is registered, `C:\ProgramData\UpdateGate` is created with and verified against a protected
   SYSTEM/Administrators DACL, task and service names restored from state are checked against a

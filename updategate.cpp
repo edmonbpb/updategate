@@ -5,6 +5,7 @@
 #include <shlobj.h>
 #include <string>
 #include <vector>
+#include <map>
 #include <cstdio>
 #include <cwchar>
 
@@ -74,6 +75,18 @@ static bool write_text(const std::wstring& path, const std::wstring& text) {
     return ok == TRUE;
 }
 
+static const DWORD k_log_max_bytes = 1024 * 1024;
+
+static void rotate_log_if_needed(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return;
+    ULARGE_INTEGER size = {};
+    size.HighPart = fad.nFileSizeHigh;
+    size.LowPart = fad.nFileSizeLow;
+    if (size.QuadPart < k_log_max_bytes) return;
+    MoveFileExW(path.c_str(), (path + L".1").c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
 static void log_line(const wchar_t* text) {
     if (!ensure_data_dir()) return;
     SYSTEMTIME st;
@@ -82,7 +95,9 @@ static void log_line(const wchar_t* text) {
     swprintf_s(stamp, L"%04u-%02u-%02u %02u:%02u:%02u  ", st.wYear, st.wMonth, st.wDay,
                st.wHour, st.wMinute, st.wSecond);
     std::wstring line = std::wstring(stamp) + text + L"\r\n";
-    HANDLE h = CreateFileW(data_path(L"guard.log").c_str(), FILE_APPEND_DATA,
+    std::wstring path = data_path(L"guard.log");
+    rotate_log_if_needed(path);
+    HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA,
                             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
                             FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
@@ -95,12 +110,40 @@ static void log_line(const wchar_t* text) {
     CloseHandle(h);
 }
 
-static bool run_capture(const std::wstring& command, std::string& out) {
+static const DWORD k_run_timeout_ms = 120000;
+static const size_t k_run_output_cap = 4u << 20;
+
+static void drain_pipe(HANDLE rd, std::string& out, size_t& drained) {
+    char buf[8192];
+    for (;;) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr) || avail == 0) return;
+        DWORD want = avail < sizeof(buf) ? avail : (DWORD)sizeof(buf);
+        DWORD got = 0;
+        if (!ReadFile(rd, buf, want, &got, nullptr) || got == 0) return;
+        drained += got;
+        if (out.size() < k_run_output_cap) out.append(buf, got);
+        if (drained >= k_run_output_cap * 2) return;
+    }
+}
+
+static bool run_capture(const std::wstring& command, std::string& out, DWORD* exit_code = nullptr) {
+    if (exit_code) *exit_code = (DWORD)-1;
     SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
     HANDLE rd = nullptr, wr = nullptr;
     if (!CreatePipe(&rd, &wr, &sa, 0)) return false;
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+            CloseHandle(job);
+            job = nullptr;
+        }
+    }
     STARTUPINFOW si = {};
+    si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
     si.hStdOutput = wr;
@@ -108,18 +151,40 @@ static bool run_capture(const std::wstring& command, std::string& out) {
     si.hStdInput = nullptr;
     PROCESS_INFORMATION pi = {};
     std::wstring cmdline = command;
-    BOOL ok = CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-                              nullptr, nullptr, &si, &pi);
+    BOOL ok = CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, TRUE,
+                              CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi);
     CloseHandle(wr);
-    if (!ok) { CloseHandle(rd); return false; }
-    char buf[8192];
-    DWORD got = 0;
-    while (ReadFile(rd, buf, sizeof(buf), &got, nullptr) && got) out.append(buf, got);
-    WaitForSingleObject(pi.hProcess, 30000);
-    CloseHandle(pi.hProcess);
+    if (!ok) {
+        CloseHandle(rd);
+        if (job) CloseHandle(job);
+        return false;
+    }
+    if (job) AssignProcessToJobObject(job, pi.hProcess);
+    ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
+
+    std::string captured;
+    size_t drained = 0;
+    ULONGLONG started = GetTickCount64();
+    bool exited = false;
+    for (;;) {
+        drain_pipe(rd, captured, drained);
+        if (WaitForSingleObject(pi.hProcess, 25) == WAIT_OBJECT_0) { exited = true; break; }
+        if (g_svc_stop || GetTickCount64() - started > k_run_timeout_ms) break;
+    }
+    if (!exited) {
+        TerminateProcess(pi.hProcess, (UINT)-1);
+        WaitForSingleObject(pi.hProcess, 5000);
+    }
+    drain_pipe(rd, captured, drained);
+    DWORD code = (DWORD)-1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    if (exit_code) *exit_code = exited ? code : (DWORD)-1;
+    CloseHandle(pi.hProcess);
+    if (job) CloseHandle(job);
     CloseHandle(rd);
-    return true;
+    out.swap(captured);
+    return exited;
 }
 
 static std::wstring ansi_to_wide(const std::string& s) {
@@ -188,19 +253,10 @@ static bool set_service_start(const wchar_t* name, DWORD start_type) {
 }
 
 
-static bool reg_set_service_start(const wchar_t* name, DWORD start) {
-    std::wstring key = std::wstring(L"SYSTEM\\CurrentControlSet\\Services\\") + name;
-    HKEY h = nullptr;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, key.c_str(), 0, KEY_SET_VALUE, &h) != ERROR_SUCCESS) return false;
-    bool ok = RegSetValueExW(h, L"Start", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&start), sizeof(start)) == ERROR_SUCCESS;
-    RegCloseKey(h);
-    return ok;
-}
-
 static bool force_service_start(const wchar_t* name, DWORD start) {
-    bool scm_ok = set_service_start(name, start);
-    bool reg_ok = reg_set_service_start(name, start);
-    return scm_ok || reg_ok;
+    if (!set_service_start(name, start)) return false;
+    DWORD actual = 0;
+    return service_start_type(name, actual) && actual == start;
 }
 
 static bool start_service(const wchar_t* name) {
@@ -217,9 +273,27 @@ static bool start_service(const wchar_t* name) {
 
 struct task_info { std::wstring name; std::wstring status; };
 
+// Folder prefixes that belong to Windows Update. schtasks reports one row per
+// trigger, so the folder list is the only thing that decides coverage; the
+// enumeration below counts every task name once.
+static const wchar_t* const k_tracked_task_folders[] = {
+    L"\\Microsoft\\Windows\\UpdateOrchestrator\\",
+    L"\\Microsoft\\Windows\\WindowsUpdate\\",
+    L"\\Microsoft\\Windows\\WaaSMedic\\",
+    L"\\Microsoft\\Windows\\InstallService\\",
+};
+
+static bool is_tracked_task(const std::wstring& name) {
+    for (const wchar_t* folder : k_tracked_task_folders) {
+        if (name.rfind(folder, 0) == 0) return true;
+    }
+    return false;
+}
+
 static std::vector<task_info> enumerate_update_tasks() {
     std::string raw;
     std::vector<task_info> tasks;
+    std::map<std::wstring, size_t> seen;
     if (!run_capture(L"schtasks.exe /query /fo csv /nh", raw)) return tasks;
     std::wstring text = ansi_to_wide(raw);
     size_t pos = 0;
@@ -242,11 +316,14 @@ static std::vector<task_info> enumerate_update_tasks() {
         }
         if (fields.size() < 3) continue;
         const std::wstring& nm = fields[0];
-        bool tracked = nm.find(L"\\Microsoft\\Windows\\UpdateOrchestrator\\") != std::wstring::npos ||
-                       nm.find(L"\\Microsoft\\Windows\\WindowsUpdate\\") != std::wstring::npos ||
-                       nm.find(L"\\Microsoft\\Windows\\WaaSMedic\\") != std::wstring::npos;
-        if (!tracked) continue;
-        tasks.push_back({nm, fields[2]});
+        if (!is_tracked_task(nm)) continue;
+        auto found = seen.find(nm);
+        if (found == seen.end()) {
+            seen.emplace(nm, tasks.size());
+            tasks.push_back({nm, fields[2]});
+        } else if (tasks[found->second].status == L"Disabled" && fields[2] != L"Disabled") {
+            tasks[found->second].status = fields[2];
+        }
     }
     return tasks;
 }
@@ -255,10 +332,9 @@ static bool task_set_enabled(const std::wstring& name, bool enabled) {
     std::wstring cmd = L"schtasks.exe /change /tn \"" + name + L"\" " +
                        (enabled ? L"/enable" : L"/disable");
     std::string raw;
-    bool ok = run_capture(cmd, raw);
-    std::wstring out = ansi_to_wide(raw);
-    if (out.find(L"ERROR") != std::wstring::npos || out.find(L"خطا") != std::wstring::npos) return false;
-    return ok;
+    DWORD code = (DWORD)-1;
+    if (!run_capture(cmd, raw, &code)) return false;
+    return code == 0;
 }
 
 // ---------------------------------------------------------------- registry
@@ -489,16 +565,26 @@ static void write_status_file() {
     text += std::wstring(L"auoptions=") + (auo.exists ? std::to_wstring(auo.value) : L"absent") + L"\r\n";
     text += std::wstring(L"tasks_disabled=") + std::to_wstring(g_tasks_disabled) + L"\r\n";
     text += std::wstring(L"tasks_total=") + std::to_wstring(g_tasks_total) + L"\r\n";
-    write_text(data_path(L"status.ini"), text);
+    static std::wstring last_written;
+    if (text == last_written) return;
+    std::wstring path = data_path(L"status.ini");
+    if (read_text(path) == text) {
+        last_written = text;
+        return;
+    }
+    if (write_text(path, text)) last_written = text;
+}
+
+static void count_tasks(const std::vector<task_info>& tasks) {
+    g_tasks_total = (int)tasks.size();
+    g_tasks_disabled = 0;
+    for (const auto& t : tasks) {
+        if (t.status == L"Disabled") g_tasks_disabled++;
+    }
 }
 
 static void refresh_task_counters() {
-    g_tasks_disabled = 0;
-    g_tasks_total = 0;
-    for (const auto& t : enumerate_update_tasks()) {
-        g_tasks_total++;
-        if (t.status == L"Disabled") g_tasks_disabled++;
-    }
+    count_tasks(enumerate_update_tasks());
 }
 
 static void enforce_quiet(bool full) {
@@ -509,12 +595,15 @@ static void enforce_quiet(bool full) {
         }
     }
     if (full) {
-        refresh_task_counters();
-        for (const auto& t : enumerate_update_tasks()) {
-            if (t.status != L"Disabled" && task_set_enabled(t.name, false))
+        std::vector<task_info> tasks = enumerate_update_tasks();
+        for (auto& t : tasks) {
+            if (t.status == L"Disabled") continue;
+            if (task_set_enabled(t.name, false)) {
+                t.status = L"Disabled";
                 log_line(L"guard: re-disabled a task");
+            }
         }
-        refresh_task_counters();
+        count_tasks(tasks);
     }
     reg_value nau = reg_read_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"NoAutoUpdate");
     if (!nau.exists || nau.value != 1) reg_write_dword(HKEY_LOCAL_MACHINE, AU_KEY, L"NoAutoUpdate", 1);
@@ -578,9 +667,16 @@ static DWORD WINAPI svc_control(DWORD control, DWORD, void*, void*) {
     if (control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN) {
         g_svc_stop = true;
         if (g_svc_event) SetEvent(g_svc_event);
-        svc_report(SERVICE_STOP_PENDING, NO_ERROR, 1000);
+        svc_report(SERVICE_STOP_PENDING, NO_ERROR, 5000);
+        return NO_ERROR;
     }
-    return NO_ERROR;
+    if (control == SERVICE_CONTROL_INTERROGATE) {
+        SERVICE_STATUS current = g_svc_state;
+        current.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+        if (g_svc_status) SetServiceStatus(g_svc_status, &current);
+        return NO_ERROR;
+    }
+    return ERROR_CALL_NOT_IMPLEMENTED;
 }
 
 static void WINAPI svc_main(DWORD, LPWSTR*) {
@@ -612,6 +708,19 @@ static int run_as_service() {
 
 // ---------------------------------------------------------------- guard install
 
+static bool set_service_recovery(SC_HANDLE svc) {
+    SC_ACTION actions[3] = {
+        {SC_ACTION_RESTART, 5000},
+        {SC_ACTION_RESTART, 60000},
+        {SC_ACTION_RESTART, 300000},
+    };
+    SERVICE_FAILURE_ACTIONSW failure = {};
+    failure.dwResetPeriod = 24 * 60 * 60;
+    failure.lpsaActions = actions;
+    failure.cActions = (DWORD)(sizeof(actions) / sizeof(actions[0]));
+    return ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS, &failure) != FALSE;
+}
+
 static bool guard_install() {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
     if (!scm) return false;
@@ -620,20 +729,25 @@ static bool guard_install() {
                                    SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS,
                                    SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, bin.c_str(),
                                    nullptr, nullptr, nullptr, L"LocalSystem", nullptr);
+    bool configured = false;
+    if (svc) {
+        configured = true;
+    } else if (GetLastError() == ERROR_SERVICE_EXISTS) {
+        svc = OpenServiceW(scm, GUARD_SERVICE, SERVICE_ALL_ACCESS);
+        if (svc) {
+            configured = ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, SERVICE_AUTO_START, SERVICE_NO_CHANGE,
+                                              bin.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr,
+                                              L"UpdateGate Update Guard") != FALSE;
+        }
+    }
     bool ok = false;
     if (svc) {
         SERVICE_DESCRIPTIONW desc = {L"Keeps the Windows Update gate closed while UpdateGate is set to block."};
         ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc);
-        ok = StartServiceW(svc, 0, nullptr) != FALSE;
+        bool recovery = set_service_recovery(svc);
+        bool started = StartServiceW(svc, 0, nullptr) != FALSE || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING;
+        ok = configured && recovery && started;
         CloseServiceHandle(svc);
-    } else if (GetLastError() == ERROR_SERVICE_EXISTS) {
-        SC_HANDLE existing = OpenServiceW(scm, GUARD_SERVICE, SERVICE_ALL_ACCESS);
-        if (existing) {
-            ok = ChangeServiceConfigW(existing, SERVICE_NO_CHANGE, SERVICE_AUTO_START, SERVICE_NO_CHANGE,
-                                      bin.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr, L"UpdateGate Update Guard") != FALSE;
-            ok = StartServiceW(existing, 0, nullptr) != FALSE || ok;
-            CloseServiceHandle(existing);
-        }
     }
     CloseServiceHandle(scm);
     log_line(ok ? L"guard service installed" : L"guard service install failed");

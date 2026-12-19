@@ -1,5 +1,6 @@
 // language: C++, file: setup.cpp, target: Windows 10/11 x64, MSVC
 // UpdateGate installer: embeds the app, installs service + shortcut + uninstall entry.
+#include "aclcheck.h"
 #include <windows.h>
 #include <shellapi.h>
 #include <windowsx.h>
@@ -89,6 +90,30 @@ static bool installed() {
     return GetFileAttributesW(app_path().c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
+// The guard service runs UpdateGate.exe as LocalSystem. A binary in a folder that
+// a standard user can write to is a local privilege escalation, so the install
+// folder (and every folder above it) must be Administrators-only.
+static bool install_path_secure(const std::wstring& dir, std::wstring& why) {
+    switch (ug_review_install_path(dir)) {
+    case UG_PATH_OK:
+        return true;
+    case UG_PATH_USER_WRITABLE:
+        why = L"پوشه‌ی نصب توسط کاربران عادی قابل نوشتن است. سرویس نگهبان با دسترسی SYSTEM از همین فایل اجرا می‌شود، "
+              L"پس نصب در این پوشه امن نیست؛ Program Files را انتخاب کنید.";
+        break;
+    case UG_PATH_REPARSE_POINT:
+        why = L"یکی از پوشه‌های مسیر نصب یک لینک است. نصب در این مسیر امن نیست؛ Program Files را انتخاب کنید.";
+        break;
+    case UG_PATH_UNREADABLE:
+        why = L"خواندن دسترسی‌های پوشه‌ی نصب ممکن نشد. Program Files را انتخاب کنید.";
+        break;
+    default:
+        why = L"مسیر نصب معتبر نیست.";
+        break;
+    }
+    return false;
+}
+
 static bool create_shortcut() {
     wchar_t programs[MAX_PATH] = {};
     if (FAILED(SHGetFolderPathW(nullptr, CSIDL_COMMON_PROGRAMS, nullptr, 0, programs))) return false;
@@ -119,7 +144,9 @@ static void remove_shortcut() {
 }
 
 static void setup_log(const wchar_t* text) {
-    CreateDirectoryW(L"C:\\ProgramData\\UpdateGate", nullptr);
+    // The SYSTEM service trusts this folder; it is created with the explicit
+    // SYSTEM/Administrators-only DACL instead of the ProgramData default.
+    ug_secure_data_dir(L"C:\\ProgramData\\UpdateGate");
     HANDLE h = CreateFileW(L"C:\\ProgramData\\UpdateGate\\setup.log", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                             nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
@@ -130,6 +157,11 @@ static void setup_log(const wchar_t* text) {
 }
 
 static bool install_service() {
+    std::wstring why;
+    if (!install_path_secure(g_install_dir, why)) {
+        setup_log(L"install: refused - service binary path is user-writable");
+        return false;
+    }
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
     if (!scm) { setup_log(L"open scm failed"); return false; }
     std::wstring bin = L"\"" + app_path() + L"\" --svc";
@@ -159,21 +191,57 @@ static bool install_service() {
     return ok;
 }
 
-static void remove_service() {
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
-    if (!scm) return;
-    SC_HANDLE svc = OpenServiceW(scm, k_service, SERVICE_ALL_ACCESS);
+// Stops the guard service through the SCM and waits for SERVICE_STOPPED. True when
+// the service is not installed or is stopped.
+static bool stop_service() {
+    if (!service_running()) return true;
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    SC_HANDLE svc = OpenServiceW(scm, k_service, SERVICE_STOP | SERVICE_QUERY_STATUS);
+    bool stopped = false;
     if (svc) {
         SERVICE_STATUS st = {};
         ControlService(svc, SERVICE_CONTROL_STOP, &st);
-        for (int i = 0; i < 25; i++) {
+        for (int i = 0; i < 50; i++) {
             if (QueryServiceStatus(svc, &st) && st.dwCurrentState == SERVICE_STOPPED) break;
             Sleep(200);
         }
-        DeleteService(svc);
+        stopped = QueryServiceStatus(svc, &st) && st.dwCurrentState == SERVICE_STOPPED;
         CloseServiceHandle(svc);
     }
     CloseServiceHandle(scm);
+    return stopped;
+}
+
+static bool delete_service() {
+    if (!service_exists()) return true;
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
+    if (!scm) return false;
+    SC_HANDLE svc = OpenServiceW(scm, k_service, DELETE | SERVICE_QUERY_STATUS);
+    bool ok = false;
+    if (svc) {
+        ok = DeleteService(svc) != FALSE;
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+    return ok;
+}
+
+// PID of the running guard service, 0 when it is not running.
+static DWORD service_process_id() {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return 0;
+    SC_HANDLE svc = OpenServiceW(scm, k_service, SERVICE_QUERY_STATUS);
+    DWORD pid = 0;
+    if (svc) {
+        SERVICE_STATUS_PROCESS info = {};
+        DWORD bytes = 0;
+        if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&info), sizeof(info), &bytes))
+            pid = info.dwProcessId;
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+    return pid;
 }
 
 static void write_uninstall_entry() {
@@ -228,20 +296,27 @@ static bool restore_updates() {
     return ok == TRUE;
 }
 
+// Ends the tray/GUI copy in the interactive session. The service runs the same
+// image in session 0; it is stopped through the SCM by stop_service() first and is
+// never terminated here, because killing a service process behind the SCM's back
+// leaves the service in a state only a reboot clears.
 static void kill_running_app() {
+    const DWORD service_pid = service_process_id();
+    const DWORD self_pid = GetCurrentProcessId();
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return;
     PROCESSENTRY32W pe = {};
     pe.dwSize = sizeof(pe);
     if (Process32FirstW(snap, &pe)) {
         do {
-            if (_wcsicmp(pe.szExeFile, L"UpdateGate.exe") == 0) {
-                HANDLE proc = OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID);
-                if (proc) {
-                    TerminateProcess(proc, 0);
-                    CloseHandle(proc);
-                }
-            }
+            if (_wcsicmp(pe.szExeFile, L"UpdateGate.exe") != 0) continue;
+            if (pe.th32ProcessID == self_pid || (service_pid != 0 && pe.th32ProcessID == service_pid)) continue;
+            DWORD session = 0;
+            if (!ProcessIdToSessionId(pe.th32ProcessID, &session) || session == 0) continue;
+            HANDLE proc = OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID);
+            if (!proc) continue;
+            TerminateProcess(proc, 0);
+            CloseHandle(proc);
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
@@ -251,15 +326,25 @@ static bool do_install_steps(bool want_service, bool want_shortcut,
                              const std::function<void(int, const std::wstring&)>& step, std::wstring& log) {
     auto report = [&](int p, const wchar_t* t) { if (step) step(p, t); };
     setup_log(L"install: begin");
+    report(3, L"بررسی امنیت مسیر نصب");
+    {
+        std::wstring why;
+        if (!install_path_secure(g_install_dir, why)) {
+            setup_log(L"install: refused - install path is user-writable");
+            log += why + L"\r\n";
+            return false;
+        }
+    }
     report(6, L"آماده‌سازی پوشه‌ی نصب");
     if (!CreateDirectoryW(g_install_dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
         log += L"ساخت پوشه‌ی نصب ناموفق بود.\r\n";
         return false;
     }
     report(18, L"بستن نسخه‌ی قبلی");
-    remove_service();
+    stop_service();
     kill_running_app();
     Sleep(300);
+    delete_service();
     setup_log(L"install: service removed, app stopped");
     std::string exe, ico, readme;
     report(34, L"نوشتن فایل‌های برنامه");
@@ -302,9 +387,10 @@ static bool do_install(std::wstring& log) {
 
 static bool do_uninstall(std::wstring& log) {
     restore_updates();
+    stop_service();
     kill_running_app();
     Sleep(200);
-    remove_service();
+    delete_service();
     remove_shortcut();
     remove_uninstall_entry();
     std::wstring uninstaller = g_install_dir + L"\\Uninstall.exe";
@@ -537,7 +623,14 @@ static void choose_folder() {
         size_t pos = dir.find_last_of(L'\\');
         std::wstring last = (pos == std::wstring::npos) ? dir : dir.substr(pos + 1);
         if (lstrcmpiW(last.c_str(), L"UpdateGate") != 0) dir += L"\\UpdateGate";
-        if (!dir.empty()) g_install_dir = dir;
+        if (!dir.empty()) {
+            std::wstring why;
+            if (install_path_secure(dir, why)) {
+                g_install_dir = dir;
+            } else {
+                MessageBoxW(g_hwnd, why.c_str(), L"مسیر نصب امن نیست", MB_OK | MB_ICONWARNING);
+            }
+        }
     }
     CoTaskMemFree(pidl);
     InvalidateRect(g_hwnd, nullptr, FALSE);

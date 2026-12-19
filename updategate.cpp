@@ -689,6 +689,9 @@ static snapshot take_snapshot() {
 
 struct op_result {
     bool ok = true;
+    // The guard is still working: the wait ended without a verdict. This is not a
+    // failure, so the window can say "pending" instead of painting the result red.
+    bool pending = false;
     std::wstring summary;
     std::vector<std::wstring> notes;
     std::vector<std::wstring> failures;
@@ -1493,6 +1496,7 @@ static int gate_op(bool allow, op_result& r, long long wait_s) {
                 r.fail(pending.front());
                 for (size_t i = 1; i < pending.size(); ++i) r.note(pending[i]);
             }
+            r.pending = true;
             return UG_EXIT_NO_VERDICT;
         }
         why_here = L"the guard service could not be asked (" + why + L")";
@@ -1822,6 +1826,7 @@ struct model {
     bool guard_running = false;
     bool has_result = false;
     bool last_ok = true;
+    bool last_pending = false;  // the last operation is still running in the guard
     std::vector<std::wstring> notes;
     std::wstring clock;
     std::wstring last_update;
@@ -1999,11 +2004,11 @@ struct hit {
 static std::wstring signature(const model& m) {
     wchar_t buf[256];
     const long long age_min = m.tasks_measured_at > 0 ? (ug_now_seconds() - m.tasks_measured_at) / 60 : -1;
-    swprintf_s(buf, L"%d|%u|%u|%u|%d|%d|%d|%d|%s|%d|%d|%d|%d|%lld",
+    swprintf_s(buf, L"%d|%u|%u|%u|%d|%d|%d|%d|%s|%d|%d|%d|%d|%lld|%d",
                (int)m.mode, m.wu.start, m.uso.start, m.medic.start,
                m.tasks_disabled, m.tasks_total, m.guard_installed ? 1 : 0, m.guard_running ? 1 : 0,
                m.clock.c_str(), m.wu.ok ? 1 : 0, (int)m.notes.size(), m.tasks_stale ? 1 : 0,
-               m.medic_protected ? 1 : 0, age_min);
+               m.medic_protected ? 1 : 0, age_min, m.last_pending ? 1 : 0);
     return buf;
 }
 
@@ -2121,10 +2126,14 @@ static void draw(Graphics& g, float w, const model& m, int hover) {
     RectF notes_card = R(pad, 504, card_w, 96);
     fill_round(g, notes_card, 10 * g_scale, k_card, k_border);
     bool failed = m.has_result && !m.last_ok;
-    const wchar_t* notes_title = failed ? L"نتیجه‌ی آخرین عملیات: ناقص" :
+    // A transition the guard is still working on is not a failure: the card says
+    // it is pending instead of painting it red.
+    bool pending = m.has_result && m.last_pending && !m.last_ok;
+    const wchar_t* notes_title = pending ? L"نتیجه‌ی آخرین عملیات: در انتظار داوری" :
+                                 failed ? L"نتیجه‌ی آخرین عملیات: ناقص" :
                                  m.has_result ? L"نتیجه‌ی آخرین عملیات: موفق" :
                                  m.mode == gate_mode::partial ? L"دلیل وضعیت ناقص" : L"گزارش وضعیت";
-    Color title_color = failed ? k_red : (!m.has_result && m.mode == gate_mode::partial) ? k_amber : k_sub;
+    Color title_color = pending ? k_amber : failed ? k_red : (!m.has_result && m.mode == gate_mode::partial) ? k_amber : k_sub;
     label(g, notes_title, R(pad + 16, 512, card_w - 32, 18), 11, title_color, true, true, StringAlignmentFar);
     int shown = (int)m.notes.size();
     if (shown > 4) shown = 4;
@@ -2158,6 +2167,7 @@ static std::wstring g_sig;
 static void record_result(const op_result& r) {
     g_model.has_result = true;
     g_model.last_ok = r.ok;
+    g_model.last_pending = r.pending;
     g_model.notes.clear();
     if (!r.summary.empty()) g_model.notes.push_back(r.summary);
     // A documented exception (a launch-protected service that stays disabled) is

@@ -871,6 +871,7 @@ static const wchar_t* control_name(int page, int id) {
     case ID_CHK_SHORTCUT: return L"ساخت شورتکات در منوی استارت";
     case ID_CHK_SERVICE: return L"نصب سرویس نگهبان برای محافظت دائمی";
     case ID_CHK_RUN: return L"اجرای برنامه بعد از نصب";
+    case ID_CHK_LOGIN: return L"اجرا در ورود به ویندوز (در سینی)";
     default: return L"";
     }
 }
@@ -1369,7 +1370,6 @@ static LRESULT WINAPI proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (id == ID_NONE) return 0;
         g_focus = id;
         activate_selected(hwnd);
-        return 0;
         return 0;
     }
     case WM_CLOSE:

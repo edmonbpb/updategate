@@ -3,8 +3,8 @@
 A small native Windows app that turns Windows Update on and off with a single click, and keeps the
 decision enforced in the background with a resident service.
 
-No telemetry and no third-party runtime: one C++ `.exe` (299 KiB as built here) plus a single-file
-installer (532 KiB) that carries the app, the icon and the uninstaller inside it. The app requests
+No telemetry and no third-party runtime: one C++ `.exe` (441 KiB as built here) plus a single-file
+installer (757 KiB) that carries the app, the icon and the uninstaller inside it. The app requests
 administrator rights on every launch and keeps a small elevated tray process while it is open; the
 resident guard service exists only if you install it.
 
@@ -76,6 +76,13 @@ shortcut and, unless you clear the option, starts UpdateGate at sign-in. The *Ru
 writes a per-user `HKCU\...\Run` value (no machine-wide change); the window opens hidden in the
 tray. Because the app runs elevated, sign-in shows a UAC prompt.
 
+The wizard installs on a worker thread: the progress page keeps painting, the percentage and step
+line move as each step finishes, and *Cancel* is honoured at the step boundaries that leave nothing
+half-done (before the older install is torn down). After that the button disappears and the page
+says the step cannot be cancelled, instead of accepting a click it cannot honour. The uninstall page
+shows the `--allow` exit code and the `wuauserv` start type it read back, not an unconditional green
+tick.
+
 The binaries are not code-signed, so SmartScreen and UAC report "Unknown publisher". Verify the
 download before running it:
 
@@ -104,6 +111,26 @@ the guard is installed and running. The button on its right toggles *Run at logi
 elevation is involved in changing it). The card under the buttons shows the notes of the last operation
 and, while the mode is *partial*, the reasons the gate is incomplete; the CLI prints the same notes
 and exits non-zero when an operation did not verify.
+
+**Destructive actions ask twice.** The red button, removing the guard service and uninstalling from
+the wizard are all armed by the first click: the card states what the action does to the whole
+machine (or what removing the guard gives up), names the command that undoes it, and the button
+label changes to its confirm label. A second click on the same button within ten seconds runs it;
+any other click cancels the arm and does nothing else. Enter or Space on a focused button goes
+through the same path, so a keyboard user cannot skip the confirmation either. The CLI is
+deliberately single-step so scripts keep working.
+
+**Keyboard and window size.** Tab and Shift+Tab, the arrow keys, Home and End move the focus
+between the painted controls; Enter or Space activates the focused control; Escape hides the app to
+the notification area. The focused control has a visible ring and a Persian accessible name and
+role, so a screen reader can read it (`IAccPropServices` annotation; the default provider exposes
+the regions by id, not as a full child enumeration). Both windows are resizable and maximizable down
+to the size at which every card still fits, and the notes card grows with the window.
+
+**Inspecting state.** The *Last event* card shows the newest `guard.log` line in full (hover it for
+the whole line and the log path) and the last intervention. *Copy status* copies exactly what the
+window shows — mode, the three services, the task counters with their age, the guard state, the last
+event and the log path — and *Open log* opens `guard.log`, saying so when it does not exist yet.
 
 ### Closing the window
 
@@ -172,9 +199,8 @@ build_setup.bat    :: compiles UpdateGateSetup.exe, embedding the app + icons + 
 
 Both scripts call `vs_env.bat` first, which finds the MSVC toolchain through `vswhere` (Visual
 Studio 2022 / Build Tools) and falls back to the usual install paths. The compiler runs with
-`/W4 /WX`; the `/wd` suppressions kept for the legacy UI code (unused parameters, locals and static
-functions, plus int→float conversions) are listed in the two batch files, so any other warning
-fails the build. The current tree compiles with zero warnings even without them. `version.h` is the only version source: it drives the
+`/W4 /WX` and no `/wd` suppressions at all: any warning fails the build. Both translation units
+compile clean at that setting (`cl /W4 /WX /c` on each). `version.h` is the only version source: it drives the
 `VERSIONINFO` resource in both executables, the Add/Remove Programs `DisplayVersion`, and the
 wizard's version line.
 
@@ -292,6 +318,7 @@ The guard runs the same executable with `--svc`, registered as:
   means *pending, not failed*: the guard keeps working and the request stays queued until it expires
   after five minutes. Run `--status` in a minute; it shows the running transition or the verdict.
   The window only waits 30 seconds, because it cannot repaint while it waits.
+* **Intervention counters cover the retained log.** `guard.log` rotates at 1 MiB (one `.1` copy
   kept), and an intervention count reads both files. A count resets only when both files have been
   replaced.
 * **A partial block is reported as partial.** When a service or task refuses the change, the app
@@ -301,8 +328,9 @@ The guard runs the same executable with `--svc`, registered as:
   because they use the same services.
 * **No code signature.** SmartScreen and UAC show "Unknown publisher"; verify downloads with
   `SHA256SUMS`.
-* **Installer text.** The step counter reads "step x of 3" for a five-page wizard, and Cancel
-  interrupts the install only until the last safe step.
+* **Installer text.** The step counter reads "step x of 3" for a five-page wizard. Cancel is
+  honoured only at the step boundaries before the older install is removed; after that the button is
+  withdrawn and the window says the step cannot be cancelled.
 
 ## Project layout
 
@@ -313,6 +341,12 @@ The guard runs the same executable with `--svc`, registered as:
 | `aclcheck.h` | Install-path and state-folder ACL policy, and the task/service name allowlists. |
 | `restore_handshake.h` | The restore request/verdict/progress file formats, their validation, the wait budget and the caller's wait loop. |
 | `servicecfg.h` | Recovery actions and launch-protection queries, shared by the app and the installer. |
+| `arp.h` | The Programs and Features entry: measured sizes, real `REG_DWORD` flags, read-back verification. |
+| `confirm.h` | The two-step confirmation state machine shared by the app and the wizard. |
+| `autostart.h` | The per-user `HKCU\...\Run` value for *Run at login*. |
+| `setup_flow.h` | The installer's steps, progress percentage, cancel policy and verified uninstall verdict. |
+| `uiaccess.h` | Accessible names and roles for the painted controls (`IAccPropServices`). |
+| `tests/` | The 107-check installer/ARP/confirmation harness and its build script, run by CI. |
 | `resource.rc` / `setup.rc` | Icons, manifest, `VERSIONINFO` resources and the installer payload (app, icon, README). |
 | `version.h` | The single version source for the resources, the installer and the ARP entry. |
 | `build.bat` / `build_setup.bat` | One-shot MSVC builds (no project files needed). |

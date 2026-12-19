@@ -3,9 +3,9 @@
 All notable changes to UpdateGate are documented here. Versions come from
 `version.h`; the format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [1.2.1] - 2026-12-19
 
-Fixes for the three defects the live 1.2.0 verification found. No version bump yet.
+Fixes for the three defects the live 1.2.0 verification found.
 
 ### Fixed
 

@@ -89,15 +89,17 @@ static void probe_app() {
     std::printf("     child count hr=0x%08lx value=%ld\n", static_cast<unsigned long>(first.count_hr), first.count);
     std::printf("     note: regions are addressable by id, enumeration still needs a provider (count=%ld)\n", first.count);
 
-    struct probe { int id; const wchar_t* want; };
-    probe probes[] = {{1, L"غیرفعال کردن آپدیت‌ها"}, {2, L"فعال کردن آپدیت‌ها"},
-                      {6, L"حذف سرویس نگهبان"}, {7, L"اجرا در ورود"}, {3, L"کپی وضعیت"},
-                      {4, L"بازکردن لاگ"}};
+    struct probe { int id; const wchar_t* want; const wchar_t* alt; };
+    probe probes[] = {{1, L"غیرفعال کردن آپدیت‌ها", nullptr}, {2, L"فعال کردن آپدیت‌ها", nullptr},
+                      {6, L"حذف سرویس نگهبان", L"نصب سرویس نگهبان"}, {7, L"اجرا در ورود", nullptr},
+                      {3, L"کپی وضعیت", nullptr}, {4, L"بازکردن لاگ", nullptr}};
     for (const probe& p : probes) {
         region got = readable(hwnd, p.id);
-        // The run-at-login label carries the current state, which depends on the
-        // machine this harness runs on; the caption itself is what must be there.
-        bool name_ok = p.id == 7 ? got.name.find(p.want) == 0 : got.name == p.want;
+        // The run-at-login label carries the current state, and the guard button's
+        // caption follows whether the guard is installed; both depend on the machine
+        // this harness runs on. The caption itself is what must be there.
+        bool name_ok = p.id == 7 ? got.name.find(p.want) == 0
+                                 : (got.name == p.want || (p.alt && got.name == p.alt));
         std::printf("     id %d name_hr=0x%08lx role=%ld chars=%zu\n", p.id,
                     static_cast<unsigned long>(got.name_hr), got.role, got.name.size());
         if (report)

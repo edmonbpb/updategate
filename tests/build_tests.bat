@@ -41,6 +41,12 @@ if errorlevel 1 exit /b 1
 test_plan.exe
 if errorlevel 1 exit /b 1
 
+echo === test_launch_protection (measured mode, alert episode, registry fallback)
+cl %BASE% /DUPDATEGATE_HARNESS test_launch_protection.cpp /link /SUBSYSTEM:CONSOLE /OUT:test_launch_protection.exe %LIBS%
+if errorlevel 1 exit /b 1
+test_launch_protection.exe
+if errorlevel 1 exit /b 1
+
 echo === test_state (state.ini, snapshot, ledger, status.ini)
 cl %BASE% /DUPDATEGATE_HARNESS /DUPDATEGATE_TEST_ACL_STUB test_state.cpp /link /SUBSYSTEM:CONSOLE /OUT:test_state.exe %LIBS%
 if errorlevel 1 exit /b 1

@@ -27,6 +27,7 @@ set(UG_APP_SOURCES
   winupdate.cpp
   state.cpp
   log.cpp
+  alert.cpp
   plan.cpp
   engine.cpp
   restore.cpp

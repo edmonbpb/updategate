@@ -3,6 +3,39 @@
 All notable changes to UpdateGate are documented here. Versions come from
 `version.h`; the format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+Closes the launch-protection gap that let a Windows servicing reset of `WaaSMedicSvc` go unnoticed for
+two days. No version bump: this is the change set for the next release.
+
+### Fixed
+
+- A launch-protected service the SCM refuses to change (`ERROR_ACCESS_DENIED` even for `LocalSystem`)
+  is now disabled through its registry `Start` value, and the write is verified twice: the value is
+  read back, and the service manager is asked for the same start type after a short delay. The
+  fallback is logged as `intervention kind=registry target=service:<name>/registry-verified`. Normal
+  services keep the SCM-only path, and a restore keeps it too, so the documented `--allow` exception
+  for `WaaSMedicSvc` is unchanged. Windows servicing reset that service from disabled to manual on
+  2026-12-20; the guard now re-applies the fallback on its next pass instead of reporting a block it
+  could not apply.
+- `status.ini` published the intent from `state.ini` as `mode=`, so a machine whose service had been
+  reset still read `blocked`. It now publishes the mode measured on the pass that wrote the file,
+  derived from the three services' start types and the tracked tasks' states, with `mode_item=` and
+  `mode_reason=` naming what keeps a partial state partial. `--status` and the window derive their
+  mode through the same function (`measure_mode`), so all three agree about the same machine.
+
+### Added
+
+- A partial state that outlives its settling time is announced: more than two enforcement passes
+  (about 90 seconds) opens one alert episode — one `intervention kind=partial-alert` line, a banner
+  in the window naming the items, and one tray notification when the window is in the tray. The
+  episode closes on the next complete measurement, so a condition that persists for hours is one line
+  and one notification, not one per pass.
+- `tests/test_launch_protection.cpp` (51 checks): the measured mode, the alert state machine, the
+  published `status.ini` round trip, and the registry fallback against a real scratch service created
+  and deleted inside the run. That last case needs an elevated token and is skipped without one.
+  All 17 harnesses: 1,926 checks, 0 failures.
+
 ## [1.2.2] - 2026-12-21
 
 Internal refactor. No user-visible behaviour change: the gate, the guard, the tray, the log viewer,

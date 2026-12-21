@@ -48,13 +48,54 @@ struct assessment {
 // machine whose only disabled service is launch-protected still reads "allowed".
 gate_mode derive_gate_mode(int services_total, int services_disabled, int services_exempt,
                            int tasks_total, int tasks_enabled);
+
+// One measurement of the machine, in the shape measure_mode() reads. Every caller
+// that reports a mode fills this from what it actually measured, so the guard's
+// status.ini, --status and the window cannot disagree about the same machine.
+struct mode_input {
+    DWORD starts[3] = {0, 0, 0};
+    bool known[3] = {false, false, false};
+    DWORD launch_level[3] = {0, 0, 0};
+    int tasks_total = 0;
+    int tasks_disabled = 0;
+    // The task counters are backed by a measurement recent enough to stand behind.
+    // Without one the gate can still be open (the services are what Windows Update
+    // needs) but it can never be claimed closed.
+    bool tasks_measured = false;
+    // The enabled tasks by name, when the caller enumerated them. Empty means the
+    // caller only has counters, and the reason names the count instead.
+    std::vector<std::wstring> enabled_tasks;
+};
+
+struct measured_mode {
+    gate_mode mode = gate_mode::partial;
+    // What keeps the mode from being complete: "service:wuauserv", "task:<path>",
+    // "tasks" when only the counters are known. Empty for blocked and allowed.
+    std::vector<std::wstring> items;
+    std::vector<std::wstring> reasons;
+};
+
+// The one place a mode is decided. Pure, so every harness can drive it.
+gate_mode measure_mode(const mode_input& in, measured_mode& out);
+
+// A measurement taken now: one SCM pass for the three services and the freshest
+// task counters this process can stand behind.
+struct gate_measurement {
+    measured_mode mode;
+    DWORD starts[3] = {0, 0, 0};
+    bool starts_known[3] = {false, false, false};
+    DWORD launch_level[3] = {0, 0, 0};
+    int tasks_disabled = 0;
+    int tasks_total = 0;
+    long long tasks_measured_at = 0;
+    bool tasks_stale = true;
+};
+
+gate_measurement measure_gate_now();
+
 void add_service_finding(assessment& a, const wchar_t* name, bool known, DWORD start,
                          bool launch_protected);
-// The service half of an assessment from one live snapshot, falling back to the
-// start types published in a fresh status.ini when the SCM could not be read.
-assessment assess_services(const scm_snapshot& live, const status_file* fallback);
 assessment assess_state(const std::vector<task_info>& tasks);
-gate_mode display_mode(const assessment& a);
 
 // Refuses the block while Windows is servicing or about to finish an update: the
 // update services are stopped and disabled below, and doing that in the middle of an
@@ -90,5 +131,8 @@ counter_view evaluate_counters(int total, bool stale, long long measured_at, lon
 // measured at. An empty enumeration is a failed measurement, not a machine without
 // tasks, so the previous numbers are kept and marked stale.
 void publish_task_measurement(const std::vector<task_info>& tasks);
+// Publishes the measured mode, the items behind it, the service start types, the
+// counters and the open alert episode. The no-argument form measures first.
 void write_status_file();
+void write_status_file(const gate_measurement& measured);
 bool refresh_task_counters();

@@ -3,6 +3,7 @@
 // mode the machine is in, and the task counters published in status.ini.
 #include "engine.h"
 
+#include "alert.h"
 #include "log.h"
 #include "proc.h"
 #include "restore.h"
@@ -62,6 +63,67 @@ gate_mode derive_gate_mode(int services_total, int services_disabled, int servic
     return gate_mode::partial;
 }
 
+// The one place a mode is decided, and it only ever looks at measurements: the
+// three services' start types and the tracked tasks' states. The intent in
+// state.ini never enters, which is what makes status.ini a report instead of a
+// claim - 1.2.2 published the intent there, and a service Windows servicing had
+// reset stayed invisible for two days.
+gate_mode measure_mode(const mode_input& in, measured_mode& out) {
+    out = measured_mode{};
+    int services_total = 0;
+    int services_disabled = 0;
+    int services_exempt = 0;
+    for (int i = 0; i < 3; i++) {
+        const wchar_t* name = k_gated_services[i];
+        if (!in.known[i]) {
+            out.items.push_back(std::wstring(L"service:") + name);
+            out.reasons.push_back(std::wstring(L"service ") + name + L": state unknown");
+            continue;
+        }
+        services_total++;
+        if (in.starts[i] == SERVICE_DISABLED) {
+            services_disabled++;
+            if (in.launch_level[i] != 0) services_exempt++;
+        } else {
+            out.items.push_back(std::wstring(L"service:") + name);
+            out.reasons.push_back(std::wstring(L"service ") + name + L": start type " +
+                                  std::to_wstring(in.starts[i]));
+        }
+    }
+    const int tasks_enabled = in.tasks_total - in.tasks_disabled;
+    if (!in.tasks_measured) {
+        out.items.push_back(L"tasks");
+        out.reasons.push_back(L"the tracked update tasks were not measured");
+    } else if (tasks_enabled > 0) {
+        if (in.enabled_tasks.empty()) {
+            out.items.push_back(L"tasks");
+            out.reasons.push_back(std::to_wstring(tasks_enabled) + L" of " +
+                                  std::to_wstring(in.tasks_total) + L" tracked update tasks are enabled");
+        } else {
+            for (const auto& name : in.enabled_tasks) {
+                out.items.push_back(L"task:" + name);
+                out.reasons.push_back(L"task enabled: " + name);
+            }
+        }
+    }
+    if (in.tasks_measured) {
+        out.mode = derive_gate_mode(services_total, services_disabled, services_exempt, in.tasks_total,
+                                    tasks_enabled);
+    } else {
+        // No task evidence: the gate can still be open, because the services are what
+        // Windows Update needs, but it can never be claimed closed.
+        out.mode = services_total == 3 && services_disabled == services_exempt ? gate_mode::allowed
+                                                                              : gate_mode::partial;
+    }
+    if (out.mode != gate_mode::partial) {
+        out.items.clear();
+        out.reasons.clear();
+    } else if (out.reasons.empty()) {
+        out.reasons.push_back(L"not every gated service or update task could be verified");
+    }
+    return out.mode;
+}
+
 void add_service_finding(assessment& a, const wchar_t* name, bool known, DWORD start,
                          bool launch_protected) {
     if (!known) {
@@ -79,22 +141,6 @@ void add_service_finding(assessment& a, const wchar_t* name, bool known, DWORD s
 
 // The service half of an assessment from one live snapshot, falling back to the
 // start types published in a fresh status.ini when the SCM could not be read.
-assessment assess_services(const scm_snapshot& live, const status_file* fallback) {
-    assessment a;
-    for (int i = 0; i < 3; i++) {
-        bool known = live.services_known[i];
-        DWORD start = live.starts[i];
-        bool exempt = live.launch_level[i] != 0;
-        if (!known && fallback && fallback->starts_known[i]) {
-            known = true;
-            start = fallback->starts[i];
-            exempt = i == 2 && fallback->medic_protected;
-        }
-        add_service_finding(a, k_gated_services[i], known, start, exempt);
-    }
-    return a;
-}
-
 assessment assess_state(const std::vector<task_info>& tasks) {
     assessment a;
     for (const wchar_t* name : k_gated_services) {
@@ -119,12 +165,45 @@ assessment assess_state(const std::vector<task_info>& tasks) {
     return a;
 }
 
-gate_mode display_mode(const assessment& a) {
-    if (a.mode == gate_mode::blocked) return gate_mode::blocked;
-    if (read_mode() == gate_mode::allowed && a.services_total == 3 &&
-        a.services_disabled == a.services_exempt)
-        return gate_mode::allowed;
-    return gate_mode::partial;
+// One measurement of the machine for a publisher: the three services from one SCM
+// pass and the freshest task counters this process can stand behind. The counters
+// carry their own provenance, so a publisher never presents an older measurement as
+// a newer one (1.1.0 did exactly that).
+gate_measurement measure_gate_now() {
+    gate_measurement m;
+    const scm_snapshot live = query_scm_snapshot(true);
+    for (int i = 0; i < 3; i++) {
+        m.starts[i] = live.starts[i];
+        m.starts_known[i] = live.services_known[i];
+        m.launch_level[i] = live.launch_level[i];
+    }
+    int disabled = g_tasks_disabled;
+    int total = g_tasks_total;
+    long long measured_at = g_tasks_measured_at;
+    bool stale = g_tasks_stale || g_tasks_measured_at == 0;
+    const published_counters published = read_published_counters();
+    if (published.present && published.measured_at > measured_at) {
+        disabled = published.disabled;
+        total = published.total;
+        measured_at = published.measured_at;
+        stale = published.stale;
+    }
+    m.tasks_disabled = disabled;
+    m.tasks_total = total;
+    m.tasks_measured_at = measured_at;
+    m.tasks_stale = stale;
+    const counter_view view = evaluate_counters(total, stale, measured_at, ug_now_seconds());
+    mode_input in;
+    for (int i = 0; i < 3; i++) {
+        in.starts[i] = m.starts[i];
+        in.known[i] = m.starts_known[i];
+        in.launch_level[i] = m.launch_level[i];
+    }
+    in.tasks_total = total;
+    in.tasks_disabled = disabled;
+    in.tasks_measured = view.fresh;
+    measure_mode(in, m.mode);
+    return m;
 }
 
 // Refuses the block while Windows is servicing or about to finish an update: the
@@ -558,37 +637,37 @@ counter_view evaluate_counters(int total, bool stale, long long measured_at, lon
     return view;
 }
 
-void write_status_file() {
+void write_status_file() { write_status_file(measure_gate_now()); }
+
+void write_status_file(const gate_measurement& m) {
     ensure_data_dir();
     std::wstring text;
-    text += std::wstring(L"mode=") + mode_text(read_mode()) + L"\r\n";
-    DWORD starts[3] = {0, 0, 0};
+    // The measured mode, never the intent: this is the field a person reads to know
+    // what the machine is doing, so it has to be what was measured on this pass.
+    text += std::wstring(L"mode=") + mode_text(m.mode.mode) + L"\r\n";
+    for (const auto& item : m.mode.items) text += L"mode_item=" + item + L"\r\n";
+    for (const auto& reason : m.mode.reasons) text += L"mode_reason=" + reason + L"\r\n";
     for (int i = 0; i < 3; i++) {
-        const bool known = service_start_type(k_gated_services[i], starts[i]);
         text += std::wstring(L"svc=") + k_gated_services[i] + L"=" +
-                (known ? std::to_wstring(starts[i]) : L"unknown") + L"\r\n";
+                (m.starts_known[i] ? std::to_wstring(m.starts[i]) : L"unknown") + L"\r\n";
     }
     // Published so readers do not have to open the SCM to know whether the Medic
-    // service's disabled state is a documented launch-protection exception. The
-    // policy values 1.1.x published are gone with the policy layer itself.
+    // service's disabled state is a documented launch-protection exception.
     text += std::wstring(L"medic_protected=") +
-            (starts[2] == SERVICE_DISABLED && launch_protected(L"WaaSMedicSvc") != 0 ? L"1" : L"0") +
+            (m.starts_known[2] && m.starts[2] == SERVICE_DISABLED && m.launch_level[2] != 0 ? L"1" : L"0") +
             L"\r\n";
-    int disabled = g_tasks_disabled;
-    int total = g_tasks_total;
-    long long measured_at = g_tasks_measured_at;
-    bool stale = g_tasks_stale || g_tasks_measured_at == 0;
-    const published_counters published = read_published_counters();
-    if (published.present && published.measured_at > measured_at) {
-        disabled = published.disabled;
-        total = published.total;
-        measured_at = published.measured_at;
-        stale = published.stale;
+    text += std::wstring(L"tasks_disabled=") + std::to_wstring(m.tasks_disabled) + L"\r\n";
+    text += std::wstring(L"tasks_total=") + std::to_wstring(m.tasks_total) + L"\r\n";
+    text += std::wstring(L"tasks_measured_at=") + std::to_wstring(m.tasks_measured_at) + L"\r\n";
+    text += std::wstring(L"tasks_stale=") + (m.tasks_stale ? L"1" : L"0") + L"\r\n";
+    // The alert episode the guard keeps, so a reader that only has this file can
+    // show the banner and name the items without opening another one.
+    const partial_alert_state alert = load_partial_alert();
+    text += std::wstring(L"alert=") + (alert.episode ? L"1" : L"0") + L"\r\n";
+    if (alert.episode) {
+        text += L"alert_since=" + std::to_wstring(alert.since) + L"\r\n";
+        for (const auto& item : alert.items) text += L"alert_item=" + item + L"\r\n";
     }
-    text += std::wstring(L"tasks_disabled=") + std::to_wstring(disabled) + L"\r\n";
-    text += std::wstring(L"tasks_total=") + std::to_wstring(total) + L"\r\n";
-    text += std::wstring(L"tasks_measured_at=") + std::to_wstring(measured_at) + L"\r\n";
-    text += std::wstring(L"tasks_stale=") + (stale ? L"1" : L"0") + L"\r\n";
     static std::wstring last_written;
     if (text == last_written) return;
     std::wstring path = data_path(L"status.ini");

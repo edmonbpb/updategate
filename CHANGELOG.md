@@ -3,7 +3,7 @@
 All notable changes to UpdateGate are documented here. Versions come from
 `version.h`; the format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [1.3.0] - 2026-12-21
 
 Runs the window unelevated and elevates only the operations that change the machine.
 
@@ -44,10 +44,12 @@ appears when one of them is triggered.
 
 ### Known limitations
 
-- The window cannot append to `guard.log` or write `alert.ack` any more, because it no longer
-  holds a token for the administrator-only data folder. Its own two log lines (a failed tray
-  icon, the run-at-login toggle) are lost, and an open alert episode may announce its balloon
-  once more after a restart. The card still reports both outcomes.
+- The window cannot append to `guard.log` any more, because it no longer holds a token for the
+  administrator-only data folder. Its own two log lines (a failed tray icon, the run-at-login
+  toggle) are lost; the card still reports both outcomes.
+- The window cannot write `alert.ack` either, so an open alert episode may announce its balloon
+  once more after a restart. The alert itself is unchanged: the guard still opens the episode
+  and the window still shows the amber banner.
 
 ## [1.2.5] - 2026-12-21
 

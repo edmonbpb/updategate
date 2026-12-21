@@ -81,22 +81,10 @@ void enforce_quiet(bool full) {
     // One measurement per pass decides both what status.ini publishes and whether
     // the partial state has outlived its settling time. The alert is an episode, not
     // a per-pass event: it opens once, names what is wrong, and closes when the
-    // measurement is complete again.
+    // measurement is complete again. The pass itself lives in alert.cpp so the
+    // load -> step -> save cycle is the one the regression harness drives.
     const gate_measurement measured = measure_gate_now();
-    partial_alert_state alert = load_partial_alert();
-    const partial_alert_decision step = partial_alert_step(
-        alert, measured.mode.mode == gate_mode::partial, measured.mode.items, ug_now_seconds());
-    if (step.changed && !save_partial_alert(alert)) {
-        log_line(L"guard: the partial-state alert could not be recorded");
-    }
-    if (step.opened) {
-        log_intervention(L"partial-alert", L"mode:partial");
-        std::wstring detail = L"guard: partial state persisted for " + std::to_wstring(alert.consecutive) +
-                              L" enforcement passes:";
-        for (const auto& item : alert.items) detail += L" " + item;
-        log_line(detail.c_str());
-    }
-    if (step.cleared) log_line(L"guard: partial state cleared; the alert episode is over");
+    partial_alert_pass(measured.mode.mode == gate_mode::partial, measured.mode.items, ug_now_seconds());
     write_status_file(measured);
 }
 

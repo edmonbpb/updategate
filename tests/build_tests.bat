@@ -47,6 +47,12 @@ if errorlevel 1 exit /b 1
 test_launch_protection.exe
 if errorlevel 1 exit /b 1
 
+echo === test_alert_episode (the episode across load-step-save passes, file-backed)
+cl %BASE% /DUPDATEGATE_HARNESS test_alert_episode.cpp /link /SUBSYSTEM:CONSOLE /OUT:test_alert_episode.exe %LIBS%
+if errorlevel 1 exit /b 1
+test_alert_episode.exe
+if errorlevel 1 exit /b 1
+
 echo === test_state (state.ini, snapshot, ledger, status.ini)
 cl %BASE% /DUPDATEGATE_HARNESS /DUPDATEGATE_TEST_ACL_STUB test_state.cpp /link /SUBSYSTEM:CONSOLE /OUT:test_state.exe %LIBS%
 if errorlevel 1 exit /b 1

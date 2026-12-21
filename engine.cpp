@@ -668,14 +668,13 @@ void write_status_file(const gate_measurement& m) {
         text += L"alert_since=" + std::to_wstring(alert.since) + L"\r\n";
         for (const auto& item : alert.items) text += L"alert_item=" + item + L"\r\n";
     }
-    static std::wstring last_written;
-    if (text == last_written) return;
-    std::wstring path = data_path(L"status.ini");
-    if (read_text(path) == text) {
-        last_written = text;
-        return;
-    }
-    if (write_text(path, text)) last_written = text;
+    // The file itself is the only authority on whether this text is already there:
+    // an in-memory "last written" copy would skip a needed republish after another
+    // process (the app's --status --full, the CLI) wrote a different text, and
+    // status.ini would keep a measurement this pass has already superseded.
+    const std::wstring path = data_path(L"status.ini");
+    if (read_text(path) == text) return;
+    write_text(path, text);
 }
 
 static void count_tasks(const std::vector<task_info>& tasks) {

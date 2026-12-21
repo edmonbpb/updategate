@@ -3,10 +3,12 @@
 All notable changes to UpdateGate are documented here. Versions come from
 `version.h`; the format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [1.2.3] - 2026-12-21
 
 Closes the launch-protection gap that let a Windows servicing reset of `WaaSMedicSvc` go unnoticed for
-two days. No version bump: this is the change set for the next release.
+two days. The gate now re-locks a launch-protected service through its registry value, publishes the
+mode it measured instead of the mode it intended, and announces a partial state once instead of
+staying silent.
 
 ### Fixed
 

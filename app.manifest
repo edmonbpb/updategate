@@ -1,10 +1,17 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- The window runs as the person who started it: no UAC at launch, no elevated
+     tray process, and no administrator token behind a GDI+ window that only reads
+     the status. The four operations that change the machine (block, allow, and the
+     guard service's install and remove) are launched from here with the runas verb
+     on this same image, so the prompt appears when one of them is triggered. See
+     elevation.h. The installer keeps its own manifest (setup.manifest) and still
+     requires an administrator token. -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity version="1.0.0.0" processorArchitecture="amd64" name="UpdateGate" type="win32"/>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
-        <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
       </requestedPrivileges>
     </security>
   </trustInfo>

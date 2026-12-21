@@ -6,6 +6,7 @@
 #include "alert.h"
 #include "autostart.h"
 #include "confirm.h"
+#include "elevation.h"
 #include "engine.h"
 #include "guard_service.h"
 #include "log.h"
@@ -48,6 +49,11 @@ static const DWORD k_alert_poll_ms = 15000;
 // wait it always had; the command line waits the full budget and shows progress.
 static const long long k_window_wait_s = 30;
 
+// How long the unelevated window waits for the elevated child before it stops
+// waiting. The child bounds itself with --wait, so this is only the net under a
+// child that hangs; the child is never killed, because it may be mid-transition.
+static const DWORD k_elevation_timeout_ms = 300000;
+
 // ---------------------------------------------------------------- UI (custom drawn)
 
 using namespace Gdiplus;
@@ -82,6 +88,12 @@ static bool autostart_set(bool enabled, std::wstring& why) {
 static ULONG_PTR g_gdi_token = 0;
 static float g_scale = 1.0f;
 
+// The elevated operation in flight, if any. The window paints it, the timer's
+// signature includes it, and a second click while it is busy is ignored: the
+// operation is one at a time, and the window never claims a transition it has not
+// seen the end of.
+static ug_elevation::pending_op g_pending;
+
 namespace ui {
 
 struct svc_state {
@@ -113,6 +125,7 @@ struct model {
     bool has_result = false;
     bool last_ok = true;
     bool last_pending = false;  // the last operation is still running in the guard
+    bool last_cancelled = false;  // the person dismissed the UAC prompt; nothing ran
     std::vector<std::wstring> notes;
     std::wstring clock;
     std::wstring last_log;
@@ -303,12 +316,13 @@ static std::wstring signature(const model& m) {
     for (const auto& item : m.alert_items) {
         for (const wchar_t c : item) alert_hash = alert_hash * 31u + (unsigned)c;
     }
-    swprintf_s(buf, L"%d|%u|%u|%u|%d|%d|%d|%d|%s|%d|%d|%d|%d|%lld|%d|%d|%u|%d|%lld|%u",
+    swprintf_s(buf, L"%d|%u|%u|%u|%d|%d|%d|%d|%s|%d|%d|%d|%d|%lld|%d|%d|%u|%d|%lld|%u|%d",
                (int)m.mode, m.wu.start, m.uso.start, m.medic.start,
                m.tasks_disabled, m.tasks_total, m.guard_installed ? 1 : 0, m.guard_running ? 1 : 0,
                m.clock.c_str(), m.wu.ok ? 1 : 0, (int)m.notes.size(), m.tasks_stale ? 1 : 0,
                m.medic_protected ? 1 : 0, age_min, m.autostart ? 1 : 0, m.last_pending ? 1 : 0,
-               intervention_hash, m.alert ? 1 : 0, m.alert_since, alert_hash);
+               intervention_hash, m.alert ? 1 : 0, m.alert_since, alert_hash,
+               (int)g_pending.p);
     return buf;
 }
 
@@ -541,7 +555,7 @@ static void draw(Graphics& g, float w, float h, const model& m, int hover, int f
     fill_round(g, hero, 12 * g_scale, k_card, k_border);
     const wchar_t* hero_title = locked ? L"آپدیت‌های ویندوز قفل است" :
                                 open ? L"آپدیت‌های ویندوز باز است" :
-                                (m.has_result && !m.last_ok) ? L"عملیات کامل نشد" :
+                                (m.has_result && !m.last_ok && !m.last_cancelled) ? L"عملیات کامل نشد" :
                                 (m.intent == gate_mode::allowed ? L"بخشی از آپدیت‌ها غیرفعال است" : L"قفل به‌طور کامل اعمال نشد");
     const wchar_t* hero_body = locked ? L"ویندوز نمی‌تواند به‌روزرسانی نصب کند. برای اجازه دادن، دکمه‌ی سبز را بزن." :
                                open ? L"ویندوز می‌تواند به‌روزرسانی نصب کند. برای بستن، دکمه‌ی قرمز را بزن." :
@@ -663,16 +677,31 @@ static void draw(Graphics& g, float w, float h, const model& m, int hover, int f
         label(g, ug_confirm_body(confirm) + L"\n" + ug_confirm_undo(confirm),
               R(geo.notes.X + 16, geo.notes.Y + 28, geo.notes.Width - 32, geo.notes.Height - 36), 10.5f, k_text, false,
               true, StringAlignmentFar);
+    } else if (ug_elevation::pending_busy(g_pending)) {
+        // The operation is with the administrator token now: the card says which of
+        // the two things is happening (the prompt, or the work) and what a cancel
+        // would mean. The hero above keeps showing the measured mode, because this
+        // window has not observed a transition yet.
+        label(g, ug_elevation::pending_title(g_pending),
+              R(geo.notes.X + 16, geo.notes.Y + 8, geo.notes.Width - 32, 18), 11, k_blue, true, true,
+              StringAlignmentFar);
+        const std::vector<std::wstring> lines = ug_elevation::pending_lines(g_pending);
+        for (size_t i = 0; i < lines.size(); i++) {
+            label(g, lines[i], R(geo.notes.X + 16, geo.notes.Y + 28.0f + (float)i * 17.0f, geo.notes.Width - 32, 16),
+                  10.5f, k_dim_a, false, true, StringAlignmentFar);
+        }
     } else {
-        bool failed = m.has_result && !m.last_ok;
+        bool failed = m.has_result && !m.last_ok && !m.last_cancelled;
         // A transition the guard is still working on is not a failure: the card says
         // it is pending instead of painting it red.
         bool pending = m.has_result && m.last_pending && !m.last_ok;
         const wchar_t* notes_title = pending ? L"نتیجه‌ی آخرین عملیات: در انتظار داوری" :
+                                     m.last_cancelled ? L"نتیجه‌ی آخرین عملیات: لغو شد" :
                                      failed ? L"نتیجه‌ی آخرین عملیات: ناقص" :
                                      m.has_result ? L"نتیجه‌ی آخرین عملیات: موفق" :
                                      m.mode == gate_mode::partial ? L"دلیل وضعیت ناقص" : L"گزارش وضعیت";
         Color title_color = pending   ? k_amber
+                            : m.last_cancelled ? k_amber
                             : failed  ? k_red
                             : (!m.has_result && m.mode == gate_mode::partial) ? k_amber
                                                                              : k_sub;
@@ -719,20 +748,23 @@ static void record_result(const op_result& r) {
     g_model.has_result = true;
     g_model.last_ok = r.ok;
     g_model.last_pending = r.pending;
+    g_model.last_cancelled = r.cancelled;
     g_model.notes.clear();
-    if (!r.summary.empty()) g_model.notes.push_back(r.summary);
-    // A documented exception (a launch-protected service that stays disabled) is
-    // part of the result even when the operation succeeded, so the card must show it.
-    for (const auto& exception : r.exceptions) {
-        if (g_model.notes.size() >= 4) break;
-        g_model.notes.push_back(exception);
-    }
-    if (!r.ok) {
-        for (const auto& failure : r.failures) {
-            if (g_model.notes.size() >= 4) break;
-            g_model.notes.push_back(failure);
-        }
-    }
+    // The card shows four lines at most, in the order the operation recorded them:
+    // the summary, then the notes the CLI prints for the same run, then the
+    // documented exceptions and, for a failure, what failed. A line that is already
+    // on the card is not repeated.
+    auto add = [](const std::wstring& line) {
+        if (line.empty() || g_model.notes.size() >= 4) return;
+        for (const auto& shown : g_model.notes)
+            if (shown == line) return;
+        g_model.notes.push_back(line);
+    };
+    add(r.summary);
+    for (const auto& note : r.notes) add(note);
+    for (const auto& exception : r.exceptions) add(exception);
+    if (!r.ok)
+        for (const auto& failure : r.failures) add(failure);
 }
 
 // Screen readers get a name and a role per painted region. Nothing else uses the
@@ -813,6 +845,99 @@ static void open_log(HWND hwnd) {
     log_window_show(hwnd);
 }
 
+// The window repaints before it blocks on the UAC prompt, so the person sees what
+// the prompt is for instead of a frozen window.
+static void paint_now(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    InvalidateRect(hwnd, nullptr, FALSE);
+    UpdateWindow(hwnd);
+}
+
+// One privileged operation. An elevated window (an administrator started it from an
+// elevated shell) runs it in this process exactly as it always did; the unelevated
+// window launches the same image with the runas verb and reads the notes and the
+// exit code the child leaves in the data folder. Either way the result is the CLI's
+// own verdict, and the mode the window shows afterwards is measured, never assumed.
+static op_result run_privileged(ug_elevation::action act, bool force, HWND hwnd) {
+    op_result r;
+    if (!ug_elevation::requires_elevation(act)) return r;
+    if (ug_elevation::process_is_elevated()) {
+        if (act == ug_elevation::action::block || act == ug_elevation::action::allow)
+            gate_op(act == ug_elevation::action::allow, force, r, k_window_wait_s);
+        else
+            r = act == ug_elevation::action::install_guard ? guard_install() : guard_remove();
+        return r;
+    }
+
+    // The child is this image with the same switch the command line takes, plus the
+    // nonce it reports through. --wait keeps the window's short budget: a transition
+    // the guard is still running comes back as exit 3 and the card says pending.
+    const std::wstring nonce = ug_elevation::new_nonce();
+    std::wstring args = ug_elevation::switch_for(act);
+    if (force && act == ug_elevation::action::block) args += L" --force";
+    if (act == ug_elevation::action::block || act == ug_elevation::action::allow)
+        args += L" --wait=" + std::to_wstring(k_window_wait_s);
+    args += L" --report=" + nonce;
+
+    g_pending = ug_elevation::pending_begin(act);
+    paint_now(hwnd);
+    ug_elevation::launch_request req;
+    req.exe = g_exe_path;
+    req.args = args;
+    req.timeout_ms = k_elevation_timeout_ms;
+    req.notify = [](void* context) {
+        g_pending = ug_elevation::pending_prompted(g_pending);
+        paint_now(static_cast<HWND>(context));
+    };
+    req.context = hwnd;
+    const ug_elevation::launch_result launched = ug_elevation::current_launcher()(req);
+
+    switch (launched.status) {
+    case ug_elevation::launch_status::cancelled:
+        g_pending = ug_elevation::pending_cancelled(g_pending);
+        r.cancelled = true;
+        r.ok = false;
+        r.summary = ug_elevation::pending_title(g_pending);
+        for (const auto& line : ug_elevation::pending_lines(g_pending)) r.note(line);
+        break;
+    case ug_elevation::launch_status::refused:
+    case ug_elevation::launch_status::failed:
+        g_pending = ug_elevation::pending_failed(g_pending, launched.error);
+        r.ok = false;
+        r.summary = ug_elevation::pending_title(g_pending);
+        for (const auto& line : ug_elevation::pending_lines(g_pending)) r.note(line);
+        break;
+    case ug_elevation::launch_status::timed_out:
+        // The child is still running and may still finish the transition; the window
+        // says so instead of claiming either outcome.
+        g_pending = ug_elevation::pending_failed(g_pending, launched.error);
+        r.ok = false;
+        r.pending = true;
+        r.summary = L"عملیات هنوز در حال اجراست";
+        r.note(L"پنجره تا پایان مهلت منتظر ماند و نتیجه‌ای نگرفت؛ وضعیت را از روی اندازه‌گیری نشان می‌دهم.");
+        break;
+    case ug_elevation::launch_status::started: {
+        const ug_elevation::reported_result reported = ug_elevation::read_result(nonce);
+        g_pending = ug_elevation::pending_finished(g_pending, (int)launched.exit_code, reported.notes);
+        r.ok = launched.exit_code == 0;
+        r.pending = launched.exit_code == UG_EXIT_NO_VERDICT;
+        r.notes = reported.notes;
+        if (!reported.present) {
+            // The exit code is still the CLI's verdict; only the words are missing.
+            r.summary = L"کد خروج: " + std::to_wstring(launched.exit_code);
+            r.note(L"نسخه‌ی مدیر یادداشتی برنگرداند؛ فقط کد خروج را دارم.");
+        } else if (!reported.notes.empty()) {
+            r.summary = reported.notes.front();
+        } else {
+            r.summary = L"کد خروج: " + std::to_wstring(launched.exit_code);
+        }
+        if (launched.exit_code != 0) r.note(L"کد خروج: " + std::to_wstring(launched.exit_code));
+        break;
+    }
+    }
+    return r;
+}
+
 
 // One activation path for the mouse, Tab+Enter and Space.
 static void activate(HWND hwnd, int id) {
@@ -824,6 +949,10 @@ static void activate(HWND hwnd, int id) {
         open_log(hwnd);
         return;
     }
+    // One operation at a time: while an elevated one is in flight this window is
+    // re-entered by its own message pump, and a second click would start a second
+    // UAC prompt on top of the first.
+    if (ug_elevation::pending_busy(g_pending)) return;
     // The red button and the guard's remove button change the whole machine, so
     // they are armed first: one click shows the consequences and the way back, the
     // second runs it. The green button is the cancel while anything is armed, and
@@ -842,13 +971,12 @@ static void activate(HWND hwnd, int id) {
         // Shift+click on the red button is the window's --block --force: the refusal
         // note tells the operator about it when Windows is servicing.
         const bool force = id == ui::id_block && (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-        op_result r;
-        // The window cannot repaint while it waits, so it keeps its short wait and
-        // reports a still-running transition as pending; the guard carries on.
-        gate_op(id == ui::id_allow, force, r, k_window_wait_s);
-        record_result(r);
+        record_result(run_privileged(id == ui::id_allow ? ug_elevation::action::allow : ug_elevation::action::block,
+                                     force, hwnd));
     } else if (id == ui::id_guard) {
-        record_result(g_model.guard_installed ? guard_remove() : guard_install());
+        record_result(run_privileged(g_model.guard_installed ? ug_elevation::action::remove_guard
+                                                             : ug_elevation::action::install_guard,
+                                     false, hwnd));
     } else if (id == ui::id_login) {
         op_result r;
         std::wstring why;

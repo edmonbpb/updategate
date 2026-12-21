@@ -1,6 +1,7 @@
 // language: C++, file: cli.cpp, target: Windows 10/11 x64, MSVC
 // The command line: argument parsing, the --status report and the process entry
 // point. The window is ui.cpp; every operation goes through restore.cpp.
+#include "elevation.h"
 #include "engine.h"
 #include "guard_service.h"
 #include "log.h"
@@ -35,6 +36,10 @@ struct gate_args {
     bool allow = true;
     bool force = false;  // --block --force: block while Windows is servicing an update
     long long wait_s = UG_WAIT_DEFAULT_S;
+    // --report=<nonce>: the window launched this process elevated and cannot see its
+    // stdout, so the notes and the exit code are also written where the window reads
+    // them. Empty for a command line a person typed.
+    std::wstring report;
     bool ok = true;
     std::wstring error;
 };
@@ -46,6 +51,10 @@ static gate_args parse_gate_args(const std::vector<std::wstring>& args) {
         long long requested = 0;
         if (args[i].compare(0, 7, L"--wait=") == 0 && parse_wait_seconds(args[i].substr(7), requested)) {
             parsed.wait_s = requested;
+            continue;
+        }
+        if (args[i].compare(0, 9, L"--report=") == 0) {
+            parsed.report = args[i].substr(9);
             continue;
         }
         if (args[i] == L"--force") {
@@ -60,6 +69,14 @@ static gate_args parse_gate_args(const std::vector<std::wstring>& args) {
         return parsed;
     }
     return parsed;
+}
+
+// The nonce the window passed, for the two guard commands whose arguments are
+// otherwise ignored. --report is the window's own switch, not a documented one.
+static std::wstring report_nonce(const std::vector<std::wstring>& args) {
+    for (const auto& arg : args)
+        if (arg.compare(0, 9, L"--report=") == 0) return arg.substr(9);
+    return {};
 }
 
 static const long long k_transition_recent_s = 600;
@@ -281,17 +298,27 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         const int code = gate_op(parsed.allow, parsed.force, r, parsed.wait_s);
         for (const auto& n : r.notes) out(n + L"\r\n");
         out(status_report(true));
+        // The window that launched this process elevated reads the same notes and the
+        // same exit code from here; a command line a person typed passes no nonce and
+        // nothing is written.
+        if (!parsed.report.empty()) ug_elevation::write_result(parsed.report, code, r.notes);
         return code;
     }
     if (arg == L"--install-guard") {
         op_result r = guard_install();
         for (const auto& n : r.notes) out(n + L"\r\n");
-        return r.ok ? 0 : 1;
+        const int code = r.ok ? 0 : 1;
+        const std::wstring nonce = report_nonce(args);
+        if (!nonce.empty()) ug_elevation::write_result(nonce, code, r.notes);
+        return code;
     }
     if (arg == L"--remove-guard") {
         op_result r = guard_remove();
         for (const auto& n : r.notes) out(n + L"\r\n");
-        return r.ok ? 0 : 1;
+        const int code = r.ok ? 0 : 1;
+        const std::wstring nonce = report_nonce(args);
+        if (!nonce.empty()) ug_elevation::write_result(nonce, code, r.notes);
+        return code;
     }
     if (arg == L"--enforce") { enforce_quiet(true); return 0; }
     if (arg == L"--tray") return run_gui(true);

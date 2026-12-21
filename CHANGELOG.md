@@ -3,6 +3,52 @@
 All notable changes to UpdateGate are documented here. Versions come from
 `version.h`; the format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+Runs the window unelevated and elevates only the operations that change the machine.
+
+`app.manifest` asked for `requireAdministrator`, so every launch showed a UAC prompt and the
+whole GDI+/tray window ran with an administrator token for as long as it was open — although
+only four operations need one. The window now runs as the person who started it, and those
+four operations are launched from it with the `runas` verb on the same image, so the prompt
+appears when one of them is triggered.
+
+### Changed
+
+- `app.manifest` requests `asInvoker`. The installer keeps its own `setup.manifest` with
+  `requireAdministrator`, so installing and uninstalling still elevate before they start.
+- Block, allow, and the guard service's install and remove go through `elevation.cpp`: the
+  window launches `UpdateGate.exe --block|--allow|--install-guard|--remove-guard` with
+  `ShellExecuteExW` and the `runas` verb, waits for it while pumping messages, and reads the
+  notes and the exit code the child leaves in `last_op.txt` in the data folder. The nonce on
+  the child's command line (`--report=<nonce>`) is the parent's, so a result left by an
+  earlier operation is never shown as this one's.
+- A dismissed UAC prompt is its own outcome: the card says "cancelled", nothing is written,
+  and the measured mode is untouched. A refused or failed launch names the Win32 error. A
+  child that outlives the wait is reported as still running, not as a verdict.
+- The window paints the pending state (waiting for the prompt, then the operation running)
+  instead of freezing, and ignores a second click while one is in flight.
+- The installer's "run UpdateGate" option starts the app unelevated; it no longer needs a
+  second prompt.
+- The run-at-login entry is unchanged and per-user, so signing in no longer shows a UAC prompt.
+
+### Added
+
+- `elevation.{h,cpp}`: which operations need a token, the `runas` launch with an injectable
+  launcher, the result file, and the pending state machine.
+- `tests/test_elevation.cpp` (108 checks): the decision table, the launch through an injected
+  launcher (cancel, refused, failed, timeout, exit codes 0/1/3/6), the result-file round trip
+  and its stale-nonce rejection, the pending state machine, the re-entrant click, and an
+  off-screen render proving the pending card paints. All 19 harnesses: 1,974 checks, 0
+  failures.
+
+### Known limitations
+
+- The window cannot append to `guard.log` or write `alert.ack` any more, because it no longer
+  holds a token for the administrator-only data folder. Its own two log lines (a failed tray
+  icon, the run-at-login toggle) are lost, and an open alert episode may announce its balloon
+  once more after a restart. The card still reports both outcomes.
+
 ## [1.2.5] - 2026-12-21
 
 Makes the tray balloon of the partial-state alert actually appear. 1.2.4 opened the episode

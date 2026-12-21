@@ -16,6 +16,10 @@ struct op_result {
     // The guard is still working: the wait ended without a verdict. This is not a
     // failure, so the window can say "pending" instead of painting the result red.
     bool pending = false;
+    // The person dismissed the UAC prompt, so nothing ran and nothing changed. It is
+    // not a failure of the operation either: the window says "cancelled" and leaves
+    // the measured mode alone.
+    bool cancelled = false;
     std::wstring summary;
     std::vector<std::wstring> notes;
     std::vector<std::wstring> failures;

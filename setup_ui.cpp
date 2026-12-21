@@ -616,8 +616,10 @@ static void run_install() { start_job(false); }
 static void run_remove() { start_job(true); }
 
 static void finish_and_close() {
+    // The app runs unelevated now, so the "run it" option starts it as the person
+    // who installed it: no second UAC prompt for a window that only reads the state.
     if (!g_removing && g_outcome == outcome::ok && opt_run && installed())
-        ShellExecuteW(nullptr, L"runas", app_path().c_str(), nullptr, g_install_dir.c_str(), SW_SHOWNORMAL);
+        ShellExecuteW(nullptr, L"open", app_path().c_str(), nullptr, g_install_dir.c_str(), SW_SHOWNORMAL);
     DestroyWindow(g_hwnd);
 }
 

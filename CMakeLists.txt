@@ -24,6 +24,7 @@ set(UG_OUTPUT_DIR "${CMAKE_BINARY_DIR}/$<0:>")
 
 set(UG_APP_SOURCES
   proc.cpp
+  elevation.cpp
   winupdate.cpp
   state.cpp
   log.cpp

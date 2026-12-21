@@ -3,6 +3,31 @@
 All notable changes to UpdateGate are documented here. Versions come from
 `version.h`; the format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.2.2] - 2026-12-21
+
+Internal refactor. No user-visible behaviour change: the gate, the guard, the tray, the log viewer,
+the installer and every exit code work exactly as in 1.2.1.
+
+### Changed
+
+- The two translation units split into 12 modules with narrow headers: `proc`, `winupdate`, `state`,
+  `log`, `plan`, `engine`, `restore`, `guard_service`, `ui`, `tray`, `log_window`, plus `cli` and the
+  installer's `installer` / `setup_ui`. Dependencies run one way, from `proc` up to `cli`.
+- The build is a CMake project (`CMakeLists.txt`, `CMakePresets.json`) that compiles both images with
+  `/W4 /WX` and no warning suppressions. `build.bat` and `build_setup.bat` are thin wrappers over the
+  presets, so the source list lives in one place.
+
+### Added
+
+- A pure plan seam: `compute_block_plan`, `compute_restore_plan`, `plan_task_restore` and
+  `parse_task_csv` decide what a block or a restore changes without touching I/O or mutable state.
+  `apply_block` / `apply_allow` execute those plans as data.
+- `tests/test_plan.cpp` (58 checks) covers the three plan functions, the `schtasks` CSV parser and the
+  `state.ini` / `status.ini` / `snapshot.ini` / ledger parsers on temporary directories. It links
+  only `proc`, `winupdate`, `state` and `plan`, so the decision layer builds and runs without the
+  engine, the guard or any window.
+- All 16 harnesses now run in one CI step: 1,885 checks, 0 failures.
+
 ## [1.2.1] - 2026-12-19
 
 Fixes for the three defects the live 1.2.0 verification found.

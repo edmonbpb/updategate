@@ -62,6 +62,24 @@ void tray_remove() {
 
 bool tray_added() { return g_tray_added; }
 
+// One balloon through the icon. The shell keeps the text in the icon's record, so
+// it is cleared right after: a later NIM_MODIFY must not re-show an old alert.
+bool tray_notify(const wchar_t* title, const wchar_t* text) {
+    if (!g_tray_added) return false;
+    NOTIFYICONDATAW nid = g_nid;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_WARNING;
+    lstrcpynW(nid.szInfoTitle, title, ARRAYSIZE(nid.szInfoTitle));
+    lstrcpynW(nid.szInfo, text, ARRAYSIZE(nid.szInfo));
+    const bool ok = Shell_NotifyIconW(NIM_MODIFY, &nid) != FALSE;
+    NOTIFYICONDATAW clear = g_nid;
+    clear.uFlags = NIF_INFO;
+    clear.szInfo[0] = L'\0';
+    clear.szInfoTitle[0] = L'\0';
+    Shell_NotifyIconW(NIM_MODIFY, &clear);
+    return ok;
+}
+
 void tray_menu(HWND hwnd, const std::function<void()>& show_app, const std::function<void()>& exit_app) {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, 1, L"باز کردن UpdateGate");

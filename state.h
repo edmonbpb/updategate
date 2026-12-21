@@ -93,17 +93,34 @@ struct published_counters {
 };
 
 // status.ini is the machine-readable picture the guard publishes for other
-// processes: the mode it believes in, the start type of each gated service, the
-// policy values and the task counters with their measurement time. The window
-// reads this file instead of opening the SCM six times per refresh, and --status
-// uses the counters while the file is fresh. `modified_at` is the last content
-// change, which is also the last full task measurement while the guard runs.
+// processes: the mode it measured, the items that keep it from being complete, the
+// start type of each gated service, the task counters with their measurement time,
+// and the partial-state alert episode. The window reads this file instead of
+// opening the SCM six times per refresh, and --status uses the counters while the
+// file is fresh. `modified_at` is the last content change, which is also the last
+// full task measurement while the guard runs.
+//
+// `mode` is a measurement, never the intent in state.ini: it is derived from the
+// service start types and the task states on the pass that wrote the file. A file
+// written by 1.2.2 or older carries the intent in that field instead, so `mode_known`
+// only says the line was there; every reader that reports a mode measures it itself
+// through measure_mode(). A `partial` mode carries the item names and the reasons, so
+// a reader can say what is wrong instead of only that something is.
 struct status_file {
     bool present = false;
     long long modified_at = 0;
     bool starts_known[3] = {false, false, false};
     DWORD starts[3] = {0, 0, 0};
     bool medic_protected = false;
+    bool mode_known = false;
+    gate_mode mode = gate_mode::partial;
+    std::vector<std::wstring> mode_items;
+    std::vector<std::wstring> mode_reasons;
+    // An open alert episode: the measured state has stayed partial for more
+    // enforcement passes than the settling time allows.
+    bool alert = false;
+    long long alert_since = 0;
+    std::vector<std::wstring> alert_items;
     published_counters counters;
 };
 

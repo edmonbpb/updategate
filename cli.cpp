@@ -123,23 +123,40 @@ static std::wstring status_report(bool compact, bool force_full = false) {
                       sf.starts_known[0] && sf.starts_known[1] && sf.starts_known[2];
 
     // Always one OpenSCManager, never six: the guard row and the service rows come
-    // from the same pass.
+    // from the same pass. The mode is measured from exactly these inputs, through the
+    // same function the guard publishes status.ini with, so --status and the window
+    // cannot disagree about the same machine.
     const scm_snapshot live = query_scm_snapshot(true);
-    assessment a;
-    if (fast) {
-        a = assess_services(live, &sf);
-        a.tasks_total = sf.counters.total;
-        a.tasks_enabled = sf.counters.total - sf.counters.disabled;
-        a.mode = derive_gate_mode(a.services_total, a.services_disabled, a.services_exempt,
-                                  a.tasks_total, a.tasks_enabled);
-        if (a.mode == gate_mode::blocked || a.mode == gate_mode::allowed) a.reasons.clear();
-        else if (a.reasons.empty()) a.reasons.push_back(L"not every gated service or update task could be verified");
-    } else {
-        a = assess_state(enumerate_update_tasks());
+    mode_input in;
+    for (int i = 0; i < 3; i++) {
+        in.known[i] = live.services_known[i];
+        in.starts[i] = live.starts[i];
+        in.launch_level[i] = live.launch_level[i];
+        if (!in.known[i] && fast && sf.starts_known[i]) {
+            in.known[i] = true;
+            in.starts[i] = sf.starts[i];
+            in.launch_level[i] = (i == 2 && sf.medic_protected) ? 1 : 0;
+        }
     }
+    if (fast) {
+        in.tasks_total = sf.counters.total;
+        in.tasks_disabled = sf.counters.disabled;
+        in.tasks_measured = published_view.fresh;
+    } else {
+        const std::vector<task_info> tasks = enumerate_update_tasks();
+        in.tasks_total = (int)tasks.size();
+        for (const auto& task : tasks) {
+            if (task.status == L"Disabled") in.tasks_disabled++;
+            else in.enabled_tasks.push_back(task.name);
+        }
+        in.tasks_measured = !tasks.empty();
+    }
+    measured_mode measured;
+    const gate_mode mode = measure_mode(in, measured);
+    const int tasks_total = in.tasks_total;
+    const int tasks_disabled = in.tasks_disabled;
 
     std::wstring out;
-    const gate_mode mode = display_mode(a);
     out += mode == gate_mode::blocked ? L"mode: blocked\r\n"
          : mode == gate_mode::partial ? L"mode: partial\r\n"
          : L"mode: allowed\r\n";
@@ -153,7 +170,13 @@ static std::wstring status_report(bool compact, bool force_full = false) {
                std::to_wstring(k_status_fresh_s) + L" s)\r\n";
     }
     if (mode == gate_mode::partial) {
-        for (const auto& reason : a.reasons) out += L"reason: " + reason + L"\r\n";
+        for (const auto& reason : measured.reasons) out += L"reason: " + reason + L"\r\n";
+    }
+    if (sf.alert && sf.alert_since > 0) {
+        std::wstring line = L"alert: the measured state has stayed partial for " +
+                            elapsed_text(now - sf.alert_since) + L", items:";
+        for (const auto& item : sf.alert_items) line += L" " + item;
+        out += line + L"\r\n";
     }
     for (int i = 0; i < 3; i++) {
         const bool live_known = live.services_known[i];
@@ -185,8 +208,8 @@ static std::wstring status_report(bool compact, bool force_full = false) {
     } else {
         out += L"intervention: none recorded\r\n";
     }
-    out += L"tasks: " + std::to_wstring(a.tasks_total - a.tasks_enabled) + L"/" +
-           std::to_wstring(a.tasks_total) + L" disabled";
+    out += L"tasks: " + std::to_wstring(tasks_disabled) + L"/" +
+           std::to_wstring(tasks_total) + L" disabled";
     if (fast) {
         long long age = now - sf.counters.measured_at;
         if (age < 0) age = 0;
@@ -201,8 +224,7 @@ static std::wstring status_report(bool compact, bool force_full = false) {
             evaluate_counters(sf.counters.total, sf.counters.stale, sf.counters.measured_at, now);
         long long age = now - sf.counters.measured_at;
         if (age < 0) age = 0;
-        if (!view.fresh || sf.counters.disabled != a.tasks_total - a.tasks_enabled ||
-            sf.counters.total != a.tasks_total) {
+        if (!view.fresh || sf.counters.disabled != tasks_disabled || sf.counters.total != tasks_total) {
             out += L"published: tasks " + std::to_wstring(sf.counters.disabled) + L"/" +
                    std::to_wstring(sf.counters.total) + L" (measured " + std::to_wstring(age) + L" s ago" +
                    (view.fresh ? L"" : L", stale") + L")\r\n";

@@ -3,6 +3,7 @@
 // annotations, the tray icon it owns and the log viewer it opens.
 #include "ui.h"
 
+#include "alert.h"
 #include "autostart.h"
 #include "confirm.h"
 #include "engine.h"
@@ -37,6 +38,11 @@
 // seconds: it takes the last status.ini published by the guard (see
 // read_status_file) and falls back to one SCM pass only when that file is stale.
 static const DWORD k_ui_refresh_ms = 5000;
+
+// The alert poll runs whether the window is visible or in the tray: a partial state
+// that outlives its settling time is exactly the case where nobody is looking at the
+// window.
+static const DWORD k_alert_poll_ms = 15000;
 
 // The window cannot repaint while it waits for a verdict, so it keeps the short
 // wait it always had; the command line waits the full budget and shows progress.
@@ -95,6 +101,12 @@ struct model {
     bool tasks_stale = true;      // status.ini says the numbers are not a measurement
     bool tasks_fresh = false;     // ...and the measurement is recent enough to show as current
     bool medic_protected = false; // WaaSMedicSvc is launch-protected, so it stays disabled
+    // The items behind a partial mode, and the alert episode the guard opened when
+    // the partial state outlived its settling time.
+    std::vector<std::wstring> mode_items;
+    bool alert = false;
+    long long alert_since = 0;
+    std::vector<std::wstring> alert_items;
     bool guard_installed = false;
     bool guard_running = false;
     bool autostart = false;
@@ -116,6 +128,7 @@ static const Color k_sub(0x8C, 0x95, 0xA4);
 static const Color k_green(0x2B, 0xD5, 0x76);
 static const Color k_red(0xE5, 0x48, 0x4D);
 static const Color k_amber(0xF2, 0xA6, 0x3B);
+static const Color k_amber_soft(0x3A, 0x2C, 0x14);
 static const Color k_blue(0x4C, 0x8D, 0xF6);
 static const Color k_dim(0x3A, 0x41, 0x4D);
 static const Color k_dim_a(0x6C, 0x76, 0x86);
@@ -203,39 +216,49 @@ static void derive_model(model& m, gate_mode intent, const status_file& status,
     }
 
     bool services_known = m.wu.ok && m.uso.ok && m.medic.ok;
-    bool all_disabled = services_known && m.wu.start == SERVICE_DISABLED &&
-                        m.uso.start == SERVICE_DISABLED && m.medic.start == SERVICE_DISABLED;
     // A launch-protected service cannot be re-enabled by anybody but Windows itself,
     // so its disabled state does not make the gate "partial" once everything else is
     // restored; it is reported on its own row instead.
     m.medic_protected = m.medic.ok && m.medic.start == SERVICE_DISABLED &&
                         (live.services_known[2] ? live.launch_level[2] != 0 : status.medic_protected);
-    const bool any_restorable_disabled = (m.wu.ok && m.wu.start == SERVICE_DISABLED) ||
-                                         (m.uso.ok && m.uso.start == SERVICE_DISABLED) ||
-                                         (m.medic.ok && m.medic.start == SERVICE_DISABLED && !m.medic_protected);
-    // Only a fresh measurement may claim the gate is closed: a stale status.ini can
-    // describe a machine whose guard stopped minutes ago, and the services alone do
-    // not say whether Windows re-enabled a task behind it.
-    bool tasks_all_disabled = counters.fresh && m.tasks_disabled == m.tasks_total;
-    if (all_disabled && tasks_all_disabled) m.mode = gate_mode::blocked;
-    else if (services_known && !any_restorable_disabled && m.intent == gate_mode::allowed) m.mode = gate_mode::allowed;
-    else m.mode = gate_mode::partial;
+    // The mode is the same measurement the guard publishes in status.ini and --status
+    // prints: the service start types and the task states, never the intent. Only a
+    // fresh measurement may claim the gate is closed, because a stale status.ini can
+    // describe a machine whose guard stopped minutes ago.
+    mode_input in;
+    for (int i = 0; i < 3; i++) {
+        const svc_state& row = *rows[i];
+        in.known[i] = row.ok;
+        in.starts[i] = row.start;
+        in.launch_level[i] = live.services_known[i] ? live.launch_level[i]
+                                                    : (i == 2 && status.medic_protected ? 1 : 0);
+    }
+    in.tasks_total = m.tasks_total;
+    in.tasks_disabled = m.tasks_disabled;
+    // The counters live in status.ini, so a stale file cannot lend them authority:
+    // the window measures no tasks itself, and "we could not verify" is partial, not
+    // a claim. --status measures live and says so.
+    in.tasks_measured = counters.fresh && status_fresh;
+    measured_mode measured;
+    m.mode = measure_mode(in, measured);
+    m.mode_items = measured.items;
     if (!m.has_result) {
         m.notes.clear();
         if (m.mode == gate_mode::partial) {
-            m.notes = read_mode_reasons();
+            m.notes = measured.reasons;
             if (m.notes.empty()) {
                 if (!services_known) m.notes.push_back(L"service state could not be read");
-                if (any_restorable_disabled && !all_disabled) m.notes.push_back(L"only some update services are disabled");
                 if (m.tasks_total == 0) m.notes.push_back(L"the task counters were never measured");
                 else if (!counters_usable) m.notes.push_back(L"the task counters are stale; run --status to measure them");
                 else if (!counters.fresh) m.notes.push_back(L"the task counters are old; run --status to measure them");
-                else if (m.tasks_disabled < m.tasks_total) m.notes.push_back(L"some tracked update tasks are still enabled");
-                if (m.medic_protected && m.intent == gate_mode::allowed)
-                    m.notes.push_back(L"WaaSMedicSvc is launch-protected and stays disabled; Windows Update works without it");
             }
+            if (m.medic_protected && m.intent == gate_mode::allowed)
+                m.notes.push_back(L"WaaSMedicSvc is launch-protected and stays disabled; Windows Update works without it");
         }
     }
+    m.alert = status.alert && status.alert_since > 0;
+    m.alert_since = status.alert_since;
+    m.alert_items = status.alert_items;
     m.guard_installed = live.guard_installed;
     m.guard_running = live.guard_running;
 }
@@ -276,12 +299,16 @@ static std::wstring signature(const model& m) {
     const long long age_min = m.tasks_measured_at > 0 ? (ug_now_seconds() - m.tasks_measured_at) / 60 : -1;
     unsigned intervention_hash = 0;
     for (const wchar_t c : m.last_intervention) intervention_hash = intervention_hash * 31u + (unsigned)c;
-    swprintf_s(buf, L"%d|%u|%u|%u|%d|%d|%d|%d|%s|%d|%d|%d|%d|%lld|%d|%d|%u",
+    unsigned alert_hash = 0;
+    for (const auto& item : m.alert_items) {
+        for (const wchar_t c : item) alert_hash = alert_hash * 31u + (unsigned)c;
+    }
+    swprintf_s(buf, L"%d|%u|%u|%u|%d|%d|%d|%d|%s|%d|%d|%d|%d|%lld|%d|%d|%u|%d|%lld|%u",
                (int)m.mode, m.wu.start, m.uso.start, m.medic.start,
                m.tasks_disabled, m.tasks_total, m.guard_installed ? 1 : 0, m.guard_running ? 1 : 0,
                m.clock.c_str(), m.wu.ok ? 1 : 0, (int)m.notes.size(), m.tasks_stale ? 1 : 0,
                m.medic_protected ? 1 : 0, age_min, m.autostart ? 1 : 0, m.last_pending ? 1 : 0,
-               intervention_hash);
+               intervention_hash, m.alert ? 1 : 0, m.alert_since, alert_hash);
     return buf;
 }
 
@@ -304,7 +331,8 @@ static const int k_focus_ids[] = {id_block, id_allow, id_guard, id_login, id_cop
 static const int k_focus_count = 6;
 
 static const float k_min_w = 600;   // logical px: two Persian button captions per row
-static const float k_min_h = 636;   // logical px: every card at its own minimum height
+// Every card at its own minimum height, plus the alert strip the banner needs.
+static const float k_min_h = 656;
 
 struct geometry {
     RectF hero, list, event, notes;
@@ -316,24 +344,31 @@ struct geometry {
 // Widths stretch with the window; heights do too, except the fixed header, hero
 // and button rows. The notes card takes all remaining height, so the layout
 // fills the window instead of leaving a dead strip at the bottom.
-static geometry layout(float w, float h) {
+//
+// `banner` reserves the alert strip inside the hero card and pushes everything
+// below it down by the same 20 px, so the banner never covers a control and the
+// minimum height still holds every card (k_min_h includes the strip).
+static const float k_banner_shift = 20.0f;
+
+static geometry layout(float w, float h, bool banner = false) {
     float pad = w < 680 ? 20.0f : 28.0f;
     float card_w = w - pad * 2;
     float gap = 12.0f;
     float bw = (card_w - gap) / 2;
+    const float shift = banner ? k_banner_shift : 0.0f;
     geometry geo;
-    geo.hero = RectF(pad, 74, card_w, 98);
-    geo.block = RectF(pad, 184, bw, 56);
-    geo.allow = RectF(pad + bw + gap, 184, bw, 56);
-    geo.list = RectF(pad, 252, card_w, 128);
-    geo.guard_btn = RectF(pad, 392, 170, 32);
-    geo.login = RectF(pad + 182, 392, 196, 32);
-    geo.event = RectF(pad, 428, card_w, 86);
-    geo.copy = RectF(pad + card_w - 212, 445, 98, 30);
-    geo.open_log = RectF(pad + card_w - 108, 445, 98, 30);
-    float notes_h = h - 522 - 18;
+    geo.hero = RectF(pad, 74, card_w, 98 + shift);
+    geo.block = RectF(pad, 184 + shift, bw, 56);
+    geo.allow = RectF(pad + bw + gap, 184 + shift, bw, 56);
+    geo.list = RectF(pad, 252 + shift, card_w, 128);
+    geo.guard_btn = RectF(pad, 392 + shift, 170, 32);
+    geo.login = RectF(pad + 182, 392 + shift, 196, 32);
+    geo.event = RectF(pad, 428 + shift, card_w, 86);
+    geo.copy = RectF(pad + card_w - 212, 445 + shift, 98, 30);
+    geo.open_log = RectF(pad + card_w - 108, 445 + shift, 98, 30);
+    float notes_h = h - (522 + shift) - 18;
     if (notes_h < 96) notes_h = 96;
-    geo.notes = RectF(pad, 522, card_w, notes_h);
+    geo.notes = RectF(pad, 522 + shift, card_w, notes_h);
     return geo;
 }
 
@@ -457,6 +492,14 @@ static std::wstring status_text(const model& m) {
                              m.mode == gate_mode::allowed ? L"آزاد" : L"ناقص";
     std::wstring out = L"UpdateGate — وضعیت\r\n";
     out += L"حالت: " + std::wstring(mode_fa) + L"\r\n";
+    if (m.alert) {
+        out += L"هشدار: وضعیت ناقص مانده — ";
+        for (size_t i = 0; i < m.alert_items.size(); i++) {
+            if (i) out += L"، ";
+            out += m.alert_items[i];
+        }
+        out += L"\r\n";
+    }
     out += L"wuauserv: " + start_phrase(m.wu) + L" / " + state_phrase(m.wu) + L"\r\n";
     out += L"UsoSvc: " + start_phrase(m.uso) + L" / " + state_phrase(m.uso) + L"\r\n";
     out += L"WaaSMedicSvc: " + start_phrase(m.medic) + L" / " + state_phrase(m.medic);
@@ -487,7 +530,7 @@ static void draw(Graphics& g, float w, float h, const model& m, int hover, int f
 
     float pad = w < 680 ? 20.0f : 28.0f;
     float card_w = w - pad * 2;
-    geometry geo = layout(w, h);
+    geometry geo = layout(w, h, m.alert);
     bool locked = m.mode == gate_mode::blocked;
     bool open = m.mode == gate_mode::allowed;
 
@@ -506,6 +549,23 @@ static void draw(Graphics& g, float w, float h, const model& m, int hover, int f
     Color hero_color = locked ? k_red : open ? k_green : k_amber;
     label(g, hero_title, R(pad + 24, geo.hero.Y + 22, card_w - 48, 32), 20, hero_color, true, true);
     label(g, hero_body, R(pad + 24, geo.hero.Y + 62, card_w - 48, 20), 12, k_sub, false, true);
+    if (m.alert) {
+        // The alert banner: the measured state has stayed partial for more passes
+        // than the settling time allows, and this names what is still wrong. It sits
+        // inside the hero card so it cannot cover a control, and the layout reserves
+        // its height.
+        RectF strip = R(pad + 16, geo.hero.Y + 84, card_w - 32, 26);
+        fill_round(g, strip, 8 * g_scale, k_amber_soft, k_amber);
+        std::wstring text = L"هشدار: وضعیت ناقص مانده — ";
+        for (size_t i = 0; i < m.alert_items.size(); i++) {
+            if (i) text += L"، ";
+            text += m.alert_items[i];
+        }
+        if (m.alert_items.empty()) text += L"دلیل نامشخص";
+        if (text.size() > 96) text = text.substr(0, 93) + L"...";
+        label(g, text, RectF(strip.X + S(10), strip.Y + S(4), strip.Width - S(20), S(18)), 11, k_amber, true,
+              true, StringAlignmentFar);
+    }
 
     auto button = [&](const RectF& lr, const std::wstring& text, const Color& fill, int id) {
         RectF r = R(lr.X, lr.Y, lr.Width, lr.Height);
@@ -700,7 +760,7 @@ static void tip_sync(HWND hwnd, bool add) {
     if (!g_tip) return;
     RECT client = {};
     GetClientRect(hwnd, &client);
-    ui::geometry geo = ui::layout((float)client.right / g_scale, (float)client.bottom / g_scale);
+    ui::geometry geo = ui::layout((float)client.right / g_scale, (float)client.bottom / g_scale, g_model.alert);
     TOOLINFOW ti = {};
     ti.cbSize = sizeof(ti);
     ti.uFlags = TTF_SUBCLASS;
@@ -814,6 +874,39 @@ static void activate(HWND hwnd, int id) {
 }
 
 
+// The alert announcement. The guard opens one episode per run of partial passes and
+// publishes it in status.ini; this process is the only one that can show a balloon,
+// so it polls for a new episode even while it sits in the tray. One announcement per
+// episode: the banner counts when the window is visible, the balloon when it is not,
+// and the record in the data folder keeps a restart from repeating either.
+static void alert_poll(HWND hwnd) {
+    static long long announced = 0;
+    const status_file status = read_status_file();
+    if (!status.alert || status.alert_since <= 0) return;
+    if (status.alert_since == announced) return;
+    if (partial_alert_announced(status.alert_since)) {
+        announced = status.alert_since;
+        return;
+    }
+    if (IsWindowVisible(hwnd)) {
+        announced = status.alert_since;
+        partial_alert_mark_announced(status.alert_since);
+        return;
+    }
+    std::wstring text = L"وضعیت ناقص مانده: ";
+    for (size_t i = 0; i < status.alert_items.size(); i++) {
+        if (i) text += L"، ";
+        text += status.alert_items[i];
+    }
+    if (status.alert_items.empty()) text += L"دلیل نامشخص";
+    if (text.size() > 240) text = text.substr(0, 237) + L"...";
+    // The in-memory record is set whether or not the write succeeds, so a data folder
+    // this process cannot write to costs the next session's memory, not a balloon
+    // every fifteen seconds.
+    announced = status.alert_since;
+    if (tray_notify(L"UpdateGate", text.c_str())) partial_alert_mark_announced(status.alert_since);
+}
+
 static void hide_to_tray(HWND hwnd) {
     tray_add(hwnd);
     // The viewer is owned by this window; leaving it on screen for an app that is
@@ -841,13 +934,14 @@ static int hit_test_at(HWND hwnd, LPARAM lp) {
     GetClientRect(hwnd, &client);
     float x = (float)GET_X_LPARAM(lp) / g_scale;
     float y = (float)GET_Y_LPARAM(lp) / g_scale;
-    return ui::hit_test(ui::layout((float)client.right / g_scale, (float)client.bottom / g_scale), x, y);
+    return ui::hit_test(ui::layout((float)client.right / g_scale, (float)client.bottom / g_scale, g_model.alert), x, y);
 }
 
 static LRESULT WINAPI ui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE:
         SetTimer(hwnd, 1, k_ui_refresh_ms, nullptr);
+        SetTimer(hwnd, 3, k_alert_poll_ms, nullptr);
         ui::read_model(g_model);
         g_sig = ui::signature(g_model);
         annotate_controls(hwnd);
@@ -858,6 +952,10 @@ static LRESULT WINAPI ui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const tray_retry state = tray_retry_tick();
             if (state == tray_retry::exhausted) log_line(L"tray icon could not be added");
             if (state != tray_retry::waiting) KillTimer(hwnd, 2);
+            return 0;
+        }
+        if (wp == 3) {
+            alert_poll(hwnd);
             return 0;
         }
         // The confirmation expires on its own even if the state never changes.

@@ -5,13 +5,15 @@
 // case runs in a temporary folder.
 //
 // This harness includes only the modules the seam needs (proc, winupdate, state,
-// plan), which is the point of the split: the decision layer compiles and runs
-// without the engine, the guard service or the window.
+// log, plan), which is the point of the split: the decision layer compiles and runs
+// without the engine, the guard service or the window. log is here because the
+// service fallback records its intervention through it.
 #include "aclcheck.h"
 #define ug_secure_data_dir(path) (true)
 #include "../proc.cpp"
 #include "../winupdate.cpp"
 #include "../state.cpp"
+#include "../log.cpp"
 #include "../plan.cpp"
 
 #include <cstdio>

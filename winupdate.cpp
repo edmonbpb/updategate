@@ -5,6 +5,7 @@
 #include "winupdate.h"
 
 #include "aclcheck.h"
+#include "log.h"
 #include "proc.h"
 #include "servicecfg.h"
 
@@ -26,6 +27,10 @@ static DWORD g_harness_launch_level = 0;
 static bool g_harness_launch_override = false;
 static bool (*g_harness_service_apply)(const wchar_t*, DWORD) = nullptr;
 static bool (*g_harness_start_service)(const wchar_t*) = nullptr;
+// Makes the SCM refuse a config change with ERROR_ACCESS_DENIED, the answer a
+// launch-protected service gives even to LocalSystem, so the registry fallback
+// can be exercised against a real service without a protected one.
+static bool g_harness_scm_denied = false;
 static int g_harness_policy_writes = 0;
 static int g_harness_policy_deletes = 0;
 static bool g_harness_policy_ok = true;
@@ -74,6 +79,64 @@ DWORD launch_protected(const wchar_t* name) {
 #endif
     return ug_service_launch_protected(name);
 }
+// The registry key the SCM reads a service's configuration from. Only a name
+// that passed ug_is_safe_service_name() ever reaches it.
+static std::wstring service_key_path(const wchar_t* name) {
+    return std::wstring(L"SYSTEM\\CurrentControlSet\\Services\\") + name;
+}
+
+// How long the SCM is given to answer with the value just written, and how often
+// it is asked. A direct registry write is visible to QueryServiceConfig at once on
+// the machines this was measured on; the poll is there for the ones where it is not.
+static const DWORD k_registry_verify_wait_ms = 100;
+static const int k_registry_verify_polls = 5;
+
+// Writes Start for a service the SCM refuses to change, then proves the write
+// twice: the value in the key, and the SCM's own answer after a short delay. The
+// second check is what makes this an intervention rather than a guess - a value
+// the SCM does not report back is reported as unverified, and the guard's next
+// pass tries again.
+static bool registry_set_service_start(const wchar_t* name, DWORD start_type, DWORD* error) {
+    if (!ug_is_safe_service_name(name)) {
+        if (error) *error = ERROR_INVALID_NAME;
+        return false;
+    }
+    if (!reg_write_dword(HKEY_LOCAL_MACHINE, service_key_path(name).c_str(), L"Start", start_type)) {
+        if (error) *error = GetLastError();
+        return false;
+    }
+    const reg_value written = reg_read_dword(HKEY_LOCAL_MACHINE, service_key_path(name).c_str(), L"Start");
+    if (!written.exists || written.value != start_type) {
+        if (error) *error = ERROR_INVALID_DATA;
+        return false;
+    }
+    for (int poll = 0; poll < k_registry_verify_polls; poll++) {
+        DWORD measured = 0;
+        if (service_start_type(name, measured) && measured == start_type) return true;
+        if (poll + 1 < k_registry_verify_polls) Sleep(k_registry_verify_wait_ms);
+    }
+    if (error) *error = ERROR_INVALID_DATA;
+    return false;
+}
+
+// The one documented refusal: a launch-protected service answers access denied
+// even for LocalSystem. Disabling it is the only change the gate needs there, and
+// Start is the value the SCM reads at boot, so it is written directly and then
+// verified. A restore (start type 2 or 3) keeps the SCM-only path, so the
+// documented --allow exception for a protected service is unchanged.
+static bool registry_fallback(const wchar_t* name, DWORD start_type, DWORD* error) {
+    DWORD write_error = 0;
+    const bool verified = registry_set_service_start(name, start_type, &write_error);
+    const std::wstring target = std::wstring(L"service:") + name +
+                                (verified ? L"/registry-verified" : L"/registry-unverified");
+    log_intervention(L"registry", target);
+    if (!verified) {
+        if (error) *error = write_error;
+        return false;
+    }
+    return true;
+}
+
 bool set_service_start(const wchar_t* name, DWORD start_type, DWORD* error) {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) {
@@ -82,8 +145,9 @@ bool set_service_start(const wchar_t* name, DWORD start_type, DWORD* error) {
     }
     SC_HANDLE svc = OpenServiceW(scm, name, SERVICE_CHANGE_CONFIG | SERVICE_STOP | SERVICE_QUERY_STATUS);
     bool ok = false;
+    DWORD scm_error = 0;
     if (!svc) {
-        if (error) *error = GetLastError();
+        scm_error = GetLastError();
     } else {
         SERVICE_STATUS st = {};
         if (QueryServiceStatus(svc, &st) && st.dwCurrentState != SERVICE_STOPPED) {
@@ -95,11 +159,22 @@ bool set_service_start(const wchar_t* name, DWORD start_type, DWORD* error) {
         }
         ok = ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, start_type, SERVICE_NO_CHANGE, nullptr,
                                   nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) != FALSE;
-        if (!ok && error) *error = GetLastError();
+#ifdef UPDATEGATE_HARNESS
+        if (g_harness_scm_denied) {
+            ok = false;
+            SetLastError(ERROR_ACCESS_DENIED);
+        }
+#endif
+        if (!ok) scm_error = GetLastError();
         CloseServiceHandle(svc);
     }
     CloseServiceHandle(scm);
-    return ok;
+    if (ok) return true;
+    if (scm_error == ERROR_ACCESS_DENIED && start_type == SERVICE_DISABLED && launch_protected(name) != 0) {
+        return registry_fallback(name, start_type, error);
+    }
+    if (error) *error = scm_error;
+    return false;
 }
 
 
@@ -300,7 +375,7 @@ reg_value reg_read_dword(HKEY root, const wchar_t* sub, const wchar_t* name) {
     return rv;
 }
 
-[[maybe_unused]] bool reg_write_dword(HKEY root, const wchar_t* sub, const wchar_t* name, DWORD value) {
+bool reg_write_dword(HKEY root, const wchar_t* sub, const wchar_t* name, DWORD value) {
     HKEY key = nullptr;
     if (RegCreateKeyExW(root, sub, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
         return false;

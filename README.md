@@ -250,10 +250,13 @@ GitHub release.
   disabled.
 * `status.ini` is published by the app, the guard and the CLI so the window can show the service
   start types and task counters without opening the service manager per service or re-enumerating
-  tasks on every repaint; it is rewritten only when it changes. The counters carry
-  `tasks_measured_at` and `tasks_stale`, `svc=<name>=<start>` carries the start types, and
-  `medic_protected` records the documented Medic exception. A writer publishes the freshest
-  measurement it knows about rather than its own older in-memory copy.
+  tasks on every repaint; it is rewritten only when it changes. `mode=` is the mode that was
+  measured on the pass that wrote the file (never the intent in `state.ini`), `mode_item=` and
+  `mode_reason=` name what keeps a partial state partial, the counters carry `tasks_measured_at` and
+  `tasks_stale`, `svc=<name>=<start>` carries the start types, `medic_protected` records the
+  documented Medic exception, and `alert=` / `alert_since=` / `alert_item=` publish the open
+  partial-state alert episode. A writer publishes the freshest measurement it knows about rather than
+  its own older in-memory copy.
 * `restore.req` and `restore.ack` carry a restore request and its verdict between the elevated app
   and the SYSTEM guard. A request is single use, expires after five minutes, and is ignored unless
   it sits in the locked state folder and the file itself is administrator-only.
@@ -313,12 +316,31 @@ The guard runs the same executable with `--svc`, registered as:
   user's hive; it is not installed for other accounts.
 * **Unelevated `--status` undercounts.** It cannot read the protected Update Orchestrator tasks, so a
   low task count means "incomplete", not "nothing is disabled".
-* **A launch-protected service stays disabled.** `WaaSMedicSvc` carries `LaunchProtected=2`, and the
-  service manager refuses `ChangeServiceConfig` for it even for `LocalSystem`. The app does not write
-  its `Start` value into the registry behind the SCM, because that change cannot be verified until a
-  reboot; instead *Enable updates* reports `allowed` with an explicit exception and updates work
-  without that repair service. Check it with `sc qc WaaSMedicSvc` and
+* **A launch-protected service is disabled through its registry value.** `WaaSMedicSvc` carries
+  `LaunchProtected=2`, and the service manager refuses `ChangeServiceConfig` for it even for
+  `LocalSystem` (error 5). Windows servicing can also reset its start type behind the gate: it did on
+  2026-12-20, and the gate could not put it back for two days. Disabling such a service now falls back
+  to writing `Start` in `HKLM\SYSTEM\CurrentControlSet\Services\<name>` directly, and the write is
+  verified twice — the value is read back, and the service manager is asked for the same start type
+  after a short delay. The fallback is logged as
+  `intervention kind=registry target=service:<name>/registry-verified`, and the guard re-applies it on
+  its next pass (every 30 seconds) if servicing resets the service again. *Enable updates* still
+  reports `allowed` with an explicit exception for the service, because the fallback is for disabling
+  only: a restore keeps the SCM-only path. Check the state with `sc qc WaaSMedicSvc` and
   `reg query HKLM\SYSTEM\CurrentControlSet\Services\WaaSMedicSvc /v LaunchProtected`.
+* **`status.ini` publishes a measured mode, not the intent.** `mode=` in
+  `C:\ProgramData\UpdateGate\status.ini` is derived from the three services' start types and the
+  tracked tasks' states on the pass that wrote the file; a `partial` mode carries `mode_item=` and
+  `mode_reason=` lines naming what is wrong. `--status` and the window derive their mode through the
+  same function, so they agree with the file. The intent stays in `state.ini` (`Mode=`), which is what
+  the guard enforces.
+* **A partial state that outlives its settling time is announced.** When the measured state stays
+  `partial` for more than two enforcement passes (about 90 seconds), the guard opens one alert
+  episode: one `intervention kind=partial-alert` line in `guard.log`, a banner in the window naming
+  the items, and one tray notification when the window is in the tray. The episode closes when a
+  measurement is complete again, so a condition that persists for hours is still one line and one
+  notification. The notification needs the window process running, because it owns the tray icon;
+  with the window closed completely, the banner and the log line are what remain.
 * **The protected items need the guard.** Windows refuses the Update Orchestrator tasks and the
   Medic service to an administrator token. With the guard installed, `--allow` hands the restore to
   it and waits for the verdict; without it, the command restores what an administrator can and lists

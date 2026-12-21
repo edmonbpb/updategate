@@ -279,6 +279,19 @@ status_file read_status_file() {
         else if (key == L"tasks_measured_at" && ug_parse_seconds(value, number)) sf.counters.measured_at = number;
         else if (key == L"tasks_stale") sf.counters.stale = value != L"0";
         else if (key == L"medic_protected") sf.medic_protected = value == L"1";
+        else if (key == L"mode") {
+            // The measured mode. A file written by 1.2.2 or older carries the intent
+            // here; mode_known stays false for anything this parser does not know, so
+            // a reader can tell "measured partial" from "no measurement published".
+            if (value == L"blocked") { sf.mode = gate_mode::blocked; sf.mode_known = true; }
+            else if (value == L"partial") { sf.mode = gate_mode::partial; sf.mode_known = true; }
+            else if (value == L"allowed") { sf.mode = gate_mode::allowed; sf.mode_known = true; }
+        }
+        else if (key == L"mode_item" && !value.empty()) sf.mode_items.push_back(value);
+        else if (key == L"mode_reason" && !value.empty()) sf.mode_reasons.push_back(value);
+        else if (key == L"alert") sf.alert = value == L"1";
+        else if (key == L"alert_since" && ug_parse_seconds(value, number)) sf.alert_since = number;
+        else if (key == L"alert_item" && !value.empty()) sf.alert_items.push_back(value);
         else if (key == L"svc") {
             const size_t second = value.find(L'=');
             if (second == std::wstring::npos) continue;

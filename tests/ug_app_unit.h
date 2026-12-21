@@ -12,6 +12,7 @@
 #include "../winupdate.cpp"
 #include "../state.cpp"
 #include "../log.cpp"
+#include "../alert.cpp"
 #include "../plan.cpp"
 #include "../engine.cpp"
 #include "../restore.cpp"

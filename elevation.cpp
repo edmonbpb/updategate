@@ -4,6 +4,8 @@
 // behind, and the state the window paints while it waits.
 #include "elevation.h"
 
+#include "unique_handle.h"
+
 #include "restore_handshake.h"
 #include "state.h"
 
@@ -20,6 +22,9 @@ static const wchar_t* const k_result_leaf = L"last_op.txt";
 // A transition through the guard can take minutes; the child itself stops waiting
 // after its own --wait budget, so this is only the net under a child that hangs.
 static const DWORD k_default_timeout_ms = 300000;
+
+// How often the wait wakes up to repaint the window and answer the tray.
+static const DWORD k_poll_ms = 100;
 
 bool requires_elevation(action a) {
     switch (a) {
@@ -46,14 +51,13 @@ const wchar_t* switch_for(action a) {
 }
 
 bool process_is_elevated() {
-    HANDLE token = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    ug::unique_handle token;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, token.put())) return false;
     TOKEN_ELEVATION elevation = {};
     DWORD size = sizeof(elevation);
     bool elevated = false;
-    if (GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size))
+    if (GetTokenInformation(token.get(), TokenElevation, &elevation, sizeof(elevation), &size))
         elevated = elevation.TokenIsElevated != 0;
-    CloseHandle(token);
     return elevated;
 }
 
@@ -145,13 +149,16 @@ launch_result launch_elevated(const launch_request& req) {
         r.error = ERROR_INVALID_HANDLE;
         return r;
     }
+    // The child is never killed here, so the handle is only ever closed.
+    ug::unique_handle child(sei.hProcess);
     if (req.notify) req.notify(req.context);
 
     const DWORD timeout = req.timeout_ms ? req.timeout_ms : k_default_timeout_ms;
     const ULONGLONG deadline = GetTickCount64() + timeout;
     bool exited = false;
     for (;;) {
-        const DWORD wait = MsgWaitForMultipleObjects(1, &sei.hProcess, FALSE, 100, QS_ALLINPUT);
+        HANDLE child_handle = child.get();
+        const DWORD wait = MsgWaitForMultipleObjects(1, &child_handle, FALSE, k_poll_ms, QS_ALLINPUT);
         if (wait == WAIT_OBJECT_0) {
             exited = true;
             break;
@@ -168,7 +175,6 @@ launch_result launch_elevated(const launch_request& req) {
         } else if (wait == WAIT_FAILED) {
             r.status = launch_status::failed;
             r.error = GetLastError();
-            CloseHandle(sei.hProcess);
             return r;
         }
         if (GetTickCount64() >= deadline) break;
@@ -178,18 +184,16 @@ launch_result launch_elevated(const launch_request& req) {
         // killing it would turn a slow operation into a half-done one.
         r.status = launch_status::timed_out;
         r.error = ERROR_TIMEOUT;
-        CloseHandle(sei.hProcess);
         return r;
     }
     DWORD code = 0;
-    if (GetExitCodeProcess(sei.hProcess, &code)) {
+    if (GetExitCodeProcess(child.get(), &code)) {
         r.status = launch_status::started;
         r.exit_code = code;
     } else {
         r.status = launch_status::failed;
         r.error = GetLastError();
     }
-    CloseHandle(sei.hProcess);
     return r;
 }
 

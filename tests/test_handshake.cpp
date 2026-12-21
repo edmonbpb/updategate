@@ -1121,17 +1121,18 @@ static void test_recovery(const std::wstring& repo) {
     check(!ug_recovery_actions_ok(&empty), L"recovery: a service without actions is refused");
     check(!ug_recovery_actions_ok(nullptr), L"recovery: a missing block is refused");
 
-    // Both TUs must use the one registration function, from install_service() and
-    // from the app's guard install, not their own copies of the actions.
+    // Both TUs must go through the one shared service module, which registers and
+    // verifies the recovery actions once; neither file builds its own copy.
     const std::wstring setup_text = read_text(repo + L"\\installer.cpp");
     const std::wstring app_text = read_text(repo + L"\\guard_service.cpp");
-    check(contains(setup_text, L"#include \"servicecfg.h\"") && contains(app_text, L"#include \"servicecfg.h\""),
+    const std::wstring ctl_text = read_text(repo + L"\\service_ctl.h");
+    check(contains(setup_text, L"#include \"service_ctl.h\"") && contains(app_text, L"#include \"service_ctl.h\""),
           L"recovery: both translation units include the shared header");
-    check(contains(setup_text, L"ug_set_service_recovery(svc)") &&
-              contains(setup_text, L"ug_verify_service_recovery(svc"),
+    check(contains(setup_text, L"ug_service_ctl::install(") &&
+              contains(ctl_text, L"ug_set_service_recovery(svc.get())"),
           L"recovery: the installer registers and verifies the actions");
-    check(contains(app_text, L"ug_set_service_recovery(svc)") &&
-              contains(app_text, L"ug_verify_service_recovery(svc"),
+    check(contains(app_text, L"ug_service_ctl::install(") &&
+              contains(ctl_text, L"ug_verify_service_recovery(svc.get()"),
           L"recovery: --install-guard registers and verifies the actions");
     check(!contains(setup_text, L"ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS") &&
               !contains(app_text, L"ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS"),

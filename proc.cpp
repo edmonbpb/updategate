@@ -3,6 +3,8 @@
 // child process whose output is captured.
 #include "proc.h"
 
+#include "unique_handle.h"
+
 #include <string>
 #include <vector>
 
@@ -12,6 +14,10 @@ std::wstring g_exe_path;
 
 static const DWORD k_run_timeout_ms = 120000;
 static const size_t k_run_output_cap = 4u << 20;
+// How often the child is checked while its output is drained, and how long a
+// terminated child is given to go away.
+static const DWORD k_poll_ms = 25;
+static const DWORD k_terminate_wait_ms = 5000;
 
 static void drain_pipe(HANDLE rd, std::string& out, size_t& drained) {
     char buf[8192];
@@ -30,59 +36,52 @@ static void drain_pipe(HANDLE rd, std::string& out, size_t& drained) {
 bool run_capture(const std::wstring& command, std::string& out, DWORD* exit_code) {
     if (exit_code) *exit_code = (DWORD)-1;
     SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
-    HANDLE rd = nullptr, wr = nullptr;
-    if (!CreatePipe(&rd, &wr, &sa, 0)) return false;
-    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    ug::unique_handle rd, wr;
+    if (!CreatePipe(rd.put(), wr.put(), &sa, 0)) return false;
+    SetHandleInformation(rd.get(), HANDLE_FLAG_INHERIT, 0);
+    ug::unique_handle job(CreateJobObjectW(nullptr, nullptr));
     if (job) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
-            CloseHandle(job);
-            job = nullptr;
-        }
+        if (!SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits)))
+            job.reset();
     }
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
-    si.hStdOutput = wr;
-    si.hStdError = wr;
+    si.hStdOutput = wr.get();
+    si.hStdError = wr.get();
     si.hStdInput = nullptr;
     PROCESS_INFORMATION pi = {};
     std::wstring cmdline = command;
     BOOL ok = CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, TRUE,
                               CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi);
-    CloseHandle(wr);
-    if (!ok) {
-        CloseHandle(rd);
-        if (job) CloseHandle(job);
-        return false;
-    }
-    if (job) AssignProcessToJobObject(job, pi.hProcess);
-    ResumeThread(pi.hThread);
-    CloseHandle(pi.hThread);
+    wr.reset();
+    if (!ok) return false;
+    ug::unique_handle process(pi.hProcess);
+    ug::unique_handle thread(pi.hThread);
+    if (job) AssignProcessToJobObject(job.get(), process.get());
+    ResumeThread(thread.get());
+    thread.reset();
 
     std::string captured;
     size_t drained = 0;
     ULONGLONG started = GetTickCount64();
     bool exited = false;
     for (;;) {
-        drain_pipe(rd, captured, drained);
-        if (WaitForSingleObject(pi.hProcess, 25) == WAIT_OBJECT_0) { exited = true; break; }
+        drain_pipe(rd.get(), captured, drained);
+        if (WaitForSingleObject(process.get(), k_poll_ms) == WAIT_OBJECT_0) { exited = true; break; }
         if (g_svc_stop || GetTickCount64() - started > k_run_timeout_ms) break;
     }
     if (!exited) {
-        TerminateProcess(pi.hProcess, (UINT)-1);
-        WaitForSingleObject(pi.hProcess, 5000);
+        TerminateProcess(process.get(), (UINT)-1);
+        WaitForSingleObject(process.get(), k_terminate_wait_ms);
     }
-    drain_pipe(rd, captured, drained);
+    drain_pipe(rd.get(), captured, drained);
     DWORD code = (DWORD)-1;
-    GetExitCodeProcess(pi.hProcess, &code);
+    GetExitCodeProcess(process.get(), &code);
     if (exit_code) *exit_code = exited ? code : (DWORD)-1;
-    CloseHandle(pi.hProcess);
-    if (job) CloseHandle(job);
-    CloseHandle(rd);
     out.swap(captured);
     return exited;
 }

@@ -3,7 +3,11 @@
 All notable changes to UpdateGate are documented here. Versions come from
 `version.h`; the format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [1.2.4] - 2026-12-21
+
+Makes the partial-state alert of 1.2.3 actually reachable. The episode was announced in the
+release notes but never opened on a real machine: the pass counter that gates it was never
+written to disk, so it restarted at zero on every enforcement pass.
 
 ### Fixed
 
@@ -12,15 +16,28 @@ All notable changes to UpdateGate are documented here. Versions come from
   was advanced without marking the state changed, so the counter restarted at zero every
   pass and never reached the threshold: `status.ini` published `mode=partial` with its
   item and reason, while no `intervention kind=partial-alert` line, no banner and no tray
-  notification ever appeared. Every counter mutation now marks the state changed, and the
-  reset on a complete pass is written too, so a run of partial passes that ended below the
-  threshold cannot make the next partial pass open an episode one pass early. The guard's
-  load -> step -> save pass moved into `alert.cpp` (`partial_alert_pass`) so the regression
-  harness drives the same cycle the guard runs.
+  notification ever appeared. Every counter mutation now marks the state changed, so the
+  counter persists across passes and a restart of the guard.
+- The same pattern in the reset path: a complete pass cleared the counter in memory without
+  marking the state changed, so the cleared value was never written. A run of partial
+  passes that ended below the threshold left its count on disk and made the next partial
+  pass open an episode one pass early. The reset is written now.
 - `status.ini` could keep a superseded measurement: the publisher skipped a write when the
   text matched an in-memory copy of what it had written before, even after another process
   (the app's `--status --full`, the CLI) had written a different text. The file itself is
   now the only authority on whether a republish is needed.
+
+### Added
+
+- `tests/test_alert_episode.cpp` (39 checks): the guard's whole enforcement pass — load
+  `partial_alert.ini` from disk, step the state machine, save it, write the intervention
+  line — moved into `alert.cpp` (`partial_alert_pass`), and the harness drives that same
+  function instead of the state machine in memory. It covers three partial passes opening
+  exactly one episode, the fourth pass staying silent, the notification decision, the
+  episode closing on a complete pass, a second episode after recovery, the reset path, a
+  simulated guard restart, and the `status.ini` republish. Against the 1.2.3 behaviour it
+  fails 26 checks. All 18 harnesses: 1,965 checks, 0 failures (1,975 in CI, where the
+  scratch-service case is not skipped).
 
 ## [1.2.3] - 2026-12-21
 

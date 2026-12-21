@@ -109,8 +109,8 @@ struct published_counters {
 struct status_file {
     bool present = false;
     long long modified_at = 0;
-    bool starts_known[3] = {false, false, false};
-    DWORD starts[3] = {0, 0, 0};
+    bool starts_known[k_gated_service_count] = {false, false, false};
+    DWORD starts[k_gated_service_count] = {0, 0, 0};
     bool medic_protected = false;
     bool mode_known = false;
     gate_mode mode = gate_mode::partial;

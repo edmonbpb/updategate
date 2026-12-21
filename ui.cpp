@@ -16,7 +16,9 @@
 #include "state.h"
 #include "tray.h"
 #include "tray_click.h"
+#include "ui_common.h"
 #include "uiaccess.h"
+#include "unique_handle.h"
 #include "winupdate.h"
 
 #include <commctrl.h>
@@ -53,6 +55,20 @@ static const long long k_window_wait_s = 30;
 // waiting. The child bounds itself with --wait, so this is only the net under a
 // child that hangs; the child is never killed, because it may be mid-transition.
 static const DWORD k_elevation_timeout_ms = 300000;
+
+// The window's own size in logical pixels, and the two sizes the layout is written
+// against: the narrow-window padding breakpoint and the tooltip's wrap width.
+static const float k_window_w = 720;
+static const float k_window_h = 660;
+static const float k_narrow_w = 680;
+static const float k_tooltip_max_w = 520;
+
+// How much of guard.log the window reads for its last-event row, and how much of a
+// line it shows before truncating it.
+static const DWORD k_log_tail_bytes = 4096;
+static const size_t k_detail_max = 360;
+static const size_t k_note_max = 108;
+static const size_t k_alert_max = 96;
 
 // ---------------------------------------------------------------- UI (custom drawn)
 
@@ -132,60 +148,35 @@ struct model {
     std::wstring last_intervention;
 };
 
-static const Color k_bg(0x0B, 0x0D, 0x10);
-static const Color k_card(0x12, 0x16, 0x1C);
-static const Color k_card_alt(0x17, 0x1C, 0x24);
-static const Color k_border(0x24, 0x2A, 0x34);
-static const Color k_text(0xE7, 0xEB, 0xF1);
-static const Color k_sub(0x8C, 0x95, 0xA4);
-static const Color k_green(0x2B, 0xD5, 0x76);
-static const Color k_red(0xE5, 0x48, 0x4D);
-static const Color k_amber(0xF2, 0xA6, 0x3B);
-static const Color k_amber_soft(0x3A, 0x2C, 0x14);
-static const Color k_blue(0x4C, 0x8D, 0xF6);
-static const Color k_dim(0x3A, 0x41, 0x4D);
-static const Color k_dim_a(0x6C, 0x76, 0x86);
+// The palette and the drawing primitives are shared with the installer wizard; see
+// ui_common.h. These adapters keep the call sites in this file reading in logical
+// pixels, with this window's own display scale.
+using ug_ui::k_amber;
+using ug_ui::k_amber_soft;
+using ug_ui::k_bg;
+using ug_ui::k_blue;
+using ug_ui::k_border;
+using ug_ui::k_card;
+using ug_ui::k_card_alt;
+using ug_ui::k_dim;
+using ug_ui::k_dim_a;
+using ug_ui::k_green;
+using ug_ui::k_red;
+using ug_ui::k_sub;
+using ug_ui::k_text;
+using ug_ui::round_rect;
+using ug_ui::fill_round;
 
-static float S(float v) { return v * g_scale; }
-static RectF R(float x, float y, float w, float h) {
-    return RectF(S(x), S(y), S(w), S(h));
-}
-
-static void round_rect(GraphicsPath& path, const RectF& r, float radius) {
-    float d = radius * 2;
-    path.AddArc(r.X, r.Y, d, d, 180.0f, 90.0f);
-    path.AddArc(r.GetRight() - d, r.Y, d, d, 270.0f, 90.0f);
-    path.AddArc(r.GetRight() - d, r.GetBottom() - d, d, d, 0.0f, 90.0f);
-    path.AddArc(r.X, r.GetBottom() - d, d, d, 90.0f, 90.0f);
-    path.CloseFigure();
-}
-
-static void fill_round(Graphics& g, const RectF& r, float radius, const Color& fill, const Color& border) {
-    GraphicsPath path;
-    round_rect(path, r, radius);
-    SolidBrush brush(fill);
-    g.FillPath(&brush, &path);
-    if (border.GetA() > 0) {
-        Pen pen(border, 1.0f);
-        g.DrawPath(&pen, &path);
-    }
-}
+static float S(float v) { return ug_ui::scale_px(v, g_scale); }
+static RectF R(float x, float y, float w, float h) { return ug_ui::scaled_rect(x, y, w, h, g_scale); }
 
 static void label(Graphics& g, const std::wstring& text, const RectF& r, float size, const Color& color,
-                   bool bold = false, bool rtl = false, StringAlignment align = StringAlignmentNear) {
-    FontFamily family(L"Segoe UI");
-    Font font(&family, size * g_scale, bold ? FontStyleBold : FontStyleRegular, UnitPixel);
-    StringFormat fmt;
-    fmt.SetAlignment(align);
-    fmt.SetLineAlignment(StringAlignmentNear);
-    if (rtl) fmt.SetFormatFlags(StringFormatFlagsDirectionRightToLeft);
-    SolidBrush brush(color);
-    g.DrawString(text.c_str(), (INT)text.size(), &font, r, &fmt, &brush);
+                  bool bold = false, bool rtl = false, StringAlignment align = StringAlignmentNear) {
+    ug_ui::label(g, text, r, size, g_scale, color, bold, rtl, align);
 }
 
 static void dot(Graphics& g, float x, float y, float radius, const Color& color) {
-    SolidBrush brush(color);
-    g.FillEllipse(&brush, S(x) - S(radius), S(y) - S(radius), S(radius * 2), S(radius * 2));
+    ug_ui::dot(g, x, y, radius, g_scale, color);
 }
 
 // The window does not enumerate tasks on every repaint (one full schtasks pass took
@@ -209,8 +200,8 @@ static void derive_model(model& m, gate_mode intent, const status_file& status,
     // Beyond the usable window the counters no longer decide what the machine is doing.
     const bool counters_usable = counters.usable;
 
-    svc_state* rows[3] = {&m.wu, &m.uso, &m.medic};
-    for (int i = 0; i < 3; i++) {
+    svc_state* rows[k_gated_service_count] = {&m.wu, &m.uso, &m.medic};
+    for (int i = 0; i < k_gated_service_count; i++) {
         svc_state& row = *rows[i];
         row.start = 0;
         row.state = 0;
@@ -239,12 +230,12 @@ static void derive_model(model& m, gate_mode intent, const status_file& status,
     // fresh measurement may claim the gate is closed, because a stale status.ini can
     // describe a machine whose guard stopped minutes ago.
     mode_input in;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < k_gated_service_count; i++) {
         const svc_state& row = *rows[i];
         in.known[i] = row.ok;
         in.starts[i] = row.start;
         in.launch_level[i] = live.services_known[i] ? live.launch_level[i]
-                                                    : (i == 2 && status.medic_protected ? 1 : 0);
+                                                    : (i == k_gated_medic_index && status.medic_protected ? 1 : 0);
     }
     in.tasks_total = m.tasks_total;
     in.tasks_disabled = m.tasks_disabled;
@@ -298,7 +289,7 @@ static void read_model(model& m) {
     // current log and one rotated file, because a count continues across rotation.
     m.last_log.clear();
     m.last_intervention.clear();
-    m.last_log = last_complete_line(read_text_tail(data_path(L"guard.log"), 4096));
+    m.last_log = last_complete_line(read_text_tail(data_path(L"guard.log"), k_log_tail_bytes));
     intervention last;
     if (last_intervention_in(read_text(data_path(L"guard.log")), last) ||
         last_intervention_in(read_text(data_path(L"guard.log.1")), last)) {
@@ -365,7 +356,7 @@ struct geometry {
 static const float k_banner_shift = 20.0f;
 
 static geometry layout(float w, float h, bool banner = false) {
-    float pad = w < 680 ? 20.0f : 28.0f;
+    float pad = w < k_narrow_w ? 20.0f : 28.0f;
     float card_w = w - pad * 2;
     float gap = 12.0f;
     float bw = (card_w - gap) / 2;
@@ -514,11 +505,12 @@ static std::wstring status_text(const model& m) {
         }
         out += L"\r\n";
     }
-    out += L"wuauserv: " + start_phrase(m.wu) + L" / " + state_phrase(m.wu) + L"\r\n";
-    out += L"UsoSvc: " + start_phrase(m.uso) + L" / " + state_phrase(m.uso) + L"\r\n";
-    out += L"WaaSMedicSvc: " + start_phrase(m.medic) + L" / " + state_phrase(m.medic);
-    if (m.medic_protected) out += L" (محافظت‌شده)";
-    out += L"\r\n";
+    const svc_state* rows[k_gated_service_count] = {&m.wu, &m.uso, &m.medic};
+    for (int i = 0; i < k_gated_service_count; i++) {
+        out += std::wstring(gated_service(i)) + L": " + start_phrase(*rows[i]) + L" / " + state_phrase(*rows[i]);
+        if (i == k_gated_medic_index && m.medic_protected) out += L" (محافظت‌شده)";
+        out += L"\r\n";
+    }
     out += L"تسک‌ها: " + tasks_line(m) + L"\r\n";
     out += L"نگهبان: " + (m.guard_running ? std::wstring(L"نصب و در حال اجرا") :
                           m.guard_installed ? std::wstring(L"نصب، اجرا نمی‌شود") : std::wstring(L"نصب نیست")) +
@@ -528,21 +520,14 @@ static std::wstring status_text(const model& m) {
     return out;
 }
 
-static void focus_ring(Graphics& g, const RectF& r) {
-    float inset = 3.0f * g_scale;
-    RectF ring(r.X - inset, r.Y - inset, r.Width + inset * 2, r.Height + inset * 2);
-    GraphicsPath path;
-    round_rect(path, ring, 15 * g_scale);
-    Pen pen(k_blue, 2.0f * g_scale);
-    g.DrawPath(&pen, &path);
-}
+static void focus_ring(Graphics& g, const RectF& r) { ug_ui::focus_ring(g, r, 15, g_scale, k_blue); }
 
 static void draw(Graphics& g, float w, float h, const model& m, int hover, int focus, ug_confirm_action confirm) {
     g.Clear(k_bg);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
 
-    float pad = w < 680 ? 20.0f : 28.0f;
+    float pad = w < k_narrow_w ? 20.0f : 28.0f;
     float card_w = w - pad * 2;
     geometry geo = layout(w, h, m.alert);
     bool locked = m.mode == gate_mode::blocked;
@@ -576,7 +561,7 @@ static void draw(Graphics& g, float w, float h, const model& m, int hover, int f
             text += m.alert_items[i];
         }
         if (m.alert_items.empty()) text += L"دلیل نامشخص";
-        if (text.size() > 96) text = text.substr(0, 93) + L"...";
+        if (text.size() > k_alert_max) text = text.substr(0, k_alert_max - 3) + L"...";
         label(g, text, RectF(strip.X + S(10), strip.Y + S(4), strip.Width - S(20), S(18)), 11, k_amber, true,
               true, StringAlignmentFar);
     }
@@ -600,13 +585,15 @@ static void draw(Graphics& g, float w, float h, const model& m, int hover, int f
 
     RectF list = R(geo.list.X, geo.list.Y, geo.list.Width, geo.list.Height);
     fill_round(g, list, 12 * g_scale, k_card, k_border);
+    // The service names come from the one table in gated.h; only the Persian labels
+    // are the window's own.
     struct row { const wchar_t* fa; const wchar_t* en; const svc_state* st; };
-    row rows[3] = {
-        {L"سرویس به‌روزرسانی ویندوز", L"wuauserv", &m.wu},
-        {L"زمان‌بند به‌روزرسانی", L"UsoSvc", &m.uso},
-        {L"سرویس محافظ به‌روزرسانی", L"WaaSMedicSvc", &m.medic},
+    row rows[k_gated_service_count] = {
+        {L"سرویس به‌روزرسانی ویندوز", gated_service(0), &m.wu},
+        {L"زمان‌بند به‌روزرسانی", gated_service(1), &m.uso},
+        {L"سرویس محافظ به‌روزرسانی", gated_service(2), &m.medic},
     };
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < k_gated_service_count; i++) {
         float y = geo.list.Y + 12.0f + (float)i * 30.0f;
         bool enabled = rows[i].st->ok && rows[i].st->start != SERVICE_DISABLED;
         // A launch-protected service that Windows refuses to re-enable is shown as a
@@ -648,7 +635,7 @@ static void draw(Graphics& g, float w, float h, const model& m, int hover, int f
     label(g, L"آخرین رویداد", R(geo.event.X + 14, geo.event.Y + 8, event_text_w, 16), 10, k_dim_a, false, true,
           StringAlignmentFar);
     std::wstring detail = m.last_log.empty() ? std::wstring(L"رویدادی در لاگ ثبت نشده است") : m.last_log;
-    if (detail.size() > 360) detail = detail.substr(0, 357) + L"...";
+    if (detail.size() > k_detail_max) detail = detail.substr(0, k_detail_max - 3) + L"...";
     label(g, detail, R(geo.event.X + 14, geo.event.Y + 24, event_text_w, 34), 10.5f, k_sub, false, false);
     // The last corrective change gets its own row: a re-disable here means something
     // put an update service or task back while the gate was blocking.
@@ -713,7 +700,7 @@ static void draw(Graphics& g, float w, float h, const model& m, int hover, int f
         if (shown > capacity) shown = capacity;
         for (int i = 0; i < shown; i++) {
             std::wstring line = m.notes[i];
-            if (line.size() > 108) line = line.substr(0, 105) + L"...";
+            if (line.size() > k_note_max) line = line.substr(0, k_note_max - 3) + L"...";
             label(g, line, R(geo.notes.X + 16, geo.notes.Y + 28.0f + (float)i * 17.0f, geo.notes.Width - 32, 16),
                   10.5f, k_dim_a, false, false);
         }
@@ -817,7 +804,7 @@ static void tip_create(HWND hwnd) {
                              0, 0, 0, 0, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!g_tip) return;
     SetWindowPos(g_tip, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    SendMessageW(g_tip, TTM_SETMAXTIPWIDTH, 0, (LPARAM)(int)(520 * g_scale));
+    SendMessageW(g_tip, TTM_SETMAXTIPWIDTH, 0, (LPARAM)(int)(k_tooltip_max_w * g_scale));
     tip_sync(hwnd, true);
 }
 
@@ -1169,7 +1156,7 @@ static LRESULT WINAPI ui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const RECT* suggested = reinterpret_cast<const RECT*>(lp);
         SetWindowPos(hwnd, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
                      suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
-        SendMessageW(g_tip, TTM_SETMAXTIPWIDTH, 0, (LPARAM)(int)(520 * g_scale));
+        SendMessageW(g_tip, TTM_SETMAXTIPWIDTH, 0, (LPARAM)(int)(k_tooltip_max_w * g_scale));
         tip_sync(hwnd, false);
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
@@ -1199,7 +1186,10 @@ static LRESULT WINAPI ui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int run_gui(bool start_in_tray) {
-    CreateMutexW(nullptr, FALSE, L"Local\\UpdateGateUI");
+    // One window per session. The handle is held for as long as the window lives and
+    // closed on the way out, so a second instance sees the mutex only while the first
+    // one is really running.
+    ug::unique_handle instance(CreateMutexW(nullptr, FALSE, L"Local\\UpdateGateUI"));
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND existing = FindWindowW(L"UpdateGateWindow", nullptr);
         if (existing) PostMessageW(existing, WM_SHOW_APP, 0, 0);
@@ -1228,7 +1218,7 @@ int run_gui(bool start_in_tray) {
     const DWORD style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME | WS_POPUP;
     const UINT dpi = GetDpiForSystem();
     g_scale = dpi / 96.0f;
-    RECT rc = {0, 0, (LONG)(720 * g_scale), (LONG)(660 * g_scale)};
+    RECT rc = {0, 0, (LONG)(k_window_w * g_scale), (LONG)(k_window_h * g_scale)};
     AdjustWindowRectExForDpi(&rc, style, FALSE, 0, dpi);
     HWND hwnd = CreateWindowExW(0, L"UpdateGateWindow", L"UpdateGate", style,
                                 CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
@@ -1241,16 +1231,13 @@ int run_gui(bool start_in_tray) {
     const UINT window_dpi = GetDpiForWindow(hwnd);
     if (window_dpi != 0 && window_dpi != dpi) {
         g_scale = window_dpi / 96.0f;
-        RECT fixed = {0, 0, (LONG)(720 * g_scale), (LONG)(660 * g_scale)};
+        RECT fixed = {0, 0, (LONG)(k_window_w * g_scale), (LONG)(k_window_h * g_scale)};
         AdjustWindowRectExForDpi(&fixed, style, FALSE, 0, window_dpi);
         SetWindowPos(hwnd, nullptr, 0, 0, fixed.right - fixed.left, fixed.bottom - fixed.top,
                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
-    BOOL dark = TRUE;
-    DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
-    DWORD corners = 2;
-    DwmSetWindowAttribute(hwnd, 33, &corners, sizeof(corners));
+    ug_ui::apply_dark_frame(hwnd);
 
     if (start_in_tray) {
         tray_add(hwnd);

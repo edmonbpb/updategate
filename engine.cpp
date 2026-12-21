@@ -8,6 +8,7 @@
 #include "proc.h"
 #include "restore.h"
 #include "restore_converge.h"
+#include "unique_handle.h"
 
 #include <cstdio>
 #include <string>
@@ -55,9 +56,10 @@ static restore_plan build_restore_plan(op_result& r) {
 // machine whose only disabled service is launch-protected still reads "allowed".
 gate_mode derive_gate_mode(int services_total, int services_disabled, int services_exempt,
                            int tasks_total, int tasks_enabled) {
-    if (services_total == 3 && services_disabled == 3 && tasks_total > 0 && tasks_enabled == 0)
+    if (services_total == k_gated_service_count && services_disabled == k_gated_service_count &&
+        tasks_total > 0 && tasks_enabled == 0)
         return gate_mode::blocked;
-    if (services_total == 3 && services_disabled == services_exempt && tasks_total > 0 &&
+    if (services_total == k_gated_service_count && services_disabled == services_exempt && tasks_total > 0 &&
         tasks_enabled == tasks_total)
         return gate_mode::allowed;
     return gate_mode::partial;
@@ -73,8 +75,8 @@ gate_mode measure_mode(const mode_input& in, measured_mode& out) {
     int services_total = 0;
     int services_disabled = 0;
     int services_exempt = 0;
-    for (int i = 0; i < 3; i++) {
-        const wchar_t* name = k_gated_services[i];
+    for (int i = 0; i < k_gated_service_count; i++) {
+        const wchar_t* name = gated_service(i);
         if (!in.known[i]) {
             out.items.push_back(std::wstring(L"service:") + name);
             out.reasons.push_back(std::wstring(L"service ") + name + L": state unknown");
@@ -112,7 +114,8 @@ gate_mode measure_mode(const mode_input& in, measured_mode& out) {
     } else {
         // No task evidence: the gate can still be open, because the services are what
         // Windows Update needs, but it can never be claimed closed.
-        out.mode = services_total == 3 && services_disabled == services_exempt ? gate_mode::allowed
+        out.mode = services_total == k_gated_service_count && services_disabled == services_exempt
+                      ? gate_mode::allowed
                                                                               : gate_mode::partial;
     }
     if (out.mode != gate_mode::partial) {
@@ -143,7 +146,8 @@ void add_service_finding(assessment& a, const wchar_t* name, bool known, DWORD s
 // start types published in a fresh status.ini when the SCM could not be read.
 assessment assess_state(const std::vector<task_info>& tasks) {
     assessment a;
-    for (const wchar_t* name : k_gated_services) {
+    for (int i = 0; i < k_gated_service_count; i++) {
+        const wchar_t* name = gated_service(i);
         DWORD start = 0;
         const bool known = service_start_type(name, start);
         add_service_finding(a, name, known, start,
@@ -172,7 +176,7 @@ assessment assess_state(const std::vector<task_info>& tasks) {
 gate_measurement measure_gate_now() {
     gate_measurement m;
     const scm_snapshot live = query_scm_snapshot(true);
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < k_gated_service_count; i++) {
         m.starts[i] = live.starts[i];
         m.starts_known[i] = live.services_known[i];
         m.launch_level[i] = live.launch_level[i];
@@ -194,7 +198,7 @@ gate_measurement measure_gate_now() {
     m.tasks_stale = stale;
     const counter_view view = evaluate_counters(total, stale, measured_at, ug_now_seconds());
     mode_input in;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < k_gated_service_count; i++) {
         in.starts[i] = m.starts[i];
         in.known[i] = m.starts_known[i];
         in.launch_level[i] = m.launch_level[i];
@@ -277,17 +281,15 @@ op_result apply_block(bool force) {
 #ifdef UPDATEGATE_HARNESS
     r.note(L"guard service: not probed in the harness");
 #else
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    ug::unique_sc_handle scm(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
     if (scm) {
-        SC_HANDLE svc = OpenServiceW(scm, GUARD_SERVICE, SERVICE_START | SERVICE_QUERY_STATUS);
+        ug::unique_sc_handle svc(OpenServiceW(scm.get(), GUARD_SERVICE, SERVICE_START | SERVICE_QUERY_STATUS));
         if (svc) {
             r.note(L"guard service: enforcing the SYSTEM-owned items");
-            StartServiceW(svc, 0, nullptr);
-            CloseServiceHandle(svc);
+            StartServiceW(svc.get(), 0, nullptr);
         } else {
             r.note(L"guard service not installed - SYSTEM-owned tasks were refused, install it for full coverage");
         }
-        CloseServiceHandle(scm);
     }
 #endif
     assessment a = assess_state(hx_enumerate_tasks());
@@ -305,9 +307,9 @@ op_result apply_block(bool force) {
 }
 
 bool updates_gated() {
-    for (const wchar_t* name : k_gated_services) {
+    for (int i = 0; i < k_gated_service_count; i++) {
         DWORD start = 0;
-        if (service_start_type(name, start) && start == SERVICE_DISABLED) return true;
+        if (service_start_type(gated_service(i), start) && start == SERVICE_DISABLED) return true;
     }
     return false;
 }
@@ -647,14 +649,17 @@ void write_status_file(const gate_measurement& m) {
     text += std::wstring(L"mode=") + mode_text(m.mode.mode) + L"\r\n";
     for (const auto& item : m.mode.items) text += L"mode_item=" + item + L"\r\n";
     for (const auto& reason : m.mode.reasons) text += L"mode_reason=" + reason + L"\r\n";
-    for (int i = 0; i < 3; i++) {
-        text += std::wstring(L"svc=") + k_gated_services[i] + L"=" +
+    for (int i = 0; i < k_gated_service_count; i++) {
+        text += std::wstring(L"svc=") + gated_service(i) + L"=" +
                 (m.starts_known[i] ? std::to_wstring(m.starts[i]) : L"unknown") + L"\r\n";
     }
     // Published so readers do not have to open the SCM to know whether the Medic
     // service's disabled state is a documented launch-protection exception.
     text += std::wstring(L"medic_protected=") +
-            (m.starts_known[2] && m.starts[2] == SERVICE_DISABLED && m.launch_level[2] != 0 ? L"1" : L"0") +
+            (m.starts_known[k_gated_medic_index] && m.starts[k_gated_medic_index] == SERVICE_DISABLED &&
+                 m.launch_level[k_gated_medic_index] != 0
+             ? L"1"
+             : L"0") +
             L"\r\n";
     text += std::wstring(L"tasks_disabled=") + std::to_wstring(m.tasks_disabled) + L"\r\n";
     text += std::wstring(L"tasks_total=") + std::to_wstring(m.tasks_total) + L"\r\n";

@@ -57,9 +57,9 @@ gate_mode derive_gate_mode(int services_total, int services_disabled, int servic
 // that reports a mode fills this from what it actually measured, so the guard's
 // status.ini, --status and the window cannot disagree about the same machine.
 struct mode_input {
-    DWORD starts[3] = {0, 0, 0};
-    bool known[3] = {false, false, false};
-    DWORD launch_level[3] = {0, 0, 0};
+    DWORD starts[k_gated_service_count] = {0, 0, 0};
+    bool known[k_gated_service_count] = {false, false, false};
+    DWORD launch_level[k_gated_service_count] = {0, 0, 0};
     int tasks_total = 0;
     int tasks_disabled = 0;
     // The task counters are backed by a measurement recent enough to stand behind.
@@ -86,9 +86,9 @@ gate_mode measure_mode(const mode_input& in, measured_mode& out);
 // task counters this process can stand behind.
 struct gate_measurement {
     measured_mode mode;
-    DWORD starts[3] = {0, 0, 0};
-    bool starts_known[3] = {false, false, false};
-    DWORD launch_level[3] = {0, 0, 0};
+    DWORD starts[k_gated_service_count] = {0, 0, 0};
+    bool starts_known[k_gated_service_count] = {false, false, false};
+    DWORD launch_level[k_gated_service_count] = {0, 0, 0};
     int tasks_disabled = 0;
     int tasks_total = 0;
     long long tasks_measured_at = 0;

@@ -7,17 +7,11 @@
 #include <utility>
 #include <vector>
 
-static const std::pair<const wchar_t*, DWORD> k_default_starts[] = {
-    {L"wuauserv", SERVICE_DEMAND_START},
-    {L"UsoSvc", SERVICE_AUTO_START},
-    {L"WaaSMedicSvc", SERVICE_DEMAND_START},
-};
-
 // What --block changes: every gated service, and every tracked task that is not
 // already disabled.
 block_plan compute_block_plan(const std::vector<task_info>& tasks) {
     block_plan plan;
-    for (const wchar_t* name : k_gated_services) plan.services.push_back(name);
+    for (int i = 0; i < k_gated_service_count; i++) plan.services.push_back(gated_service(i));
     for (const auto& task : tasks) {
         if (task.status == L"Disabled") continue;
         plan.tasks.push_back(task.name);
@@ -38,7 +32,8 @@ restore_plan compute_restore_plan(const snapshot& snap) {
         plan.from_snapshot = true;
         return plan;
     }
-    for (const auto& [name, start] : k_default_starts) plan.services.push_back({name, start});
+    for (int i = 0; i < k_gated_service_count; i++)
+        plan.services.push_back({gated_service(i), gated_service_default_start(i)});
     return plan;
 }
 

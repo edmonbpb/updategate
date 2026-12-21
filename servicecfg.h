@@ -15,6 +15,8 @@
 #ifndef UG_SERVICECFG_H
 #define UG_SERVICECFG_H
 
+#include "unique_handle.h"
+
 #include <windows.h>
 #include <string>
 #include <vector>
@@ -39,6 +41,16 @@ inline const SC_ACTION* ug_recovery_actions() {
 
 inline constexpr DWORD UG_RECOVERY_ACTION_COUNT = 3;
 inline constexpr DWORD UG_RECOVERY_RESET_PERIOD_S = 24 * 60 * 60;
+
+// How often a service state is polled, and how long each caller waits. The numbers
+// were inline in three modules before; they live here because every one of them is
+// an SCM wait.
+inline constexpr DWORD UG_SERVICE_POLL_MS = 200;
+inline constexpr int UG_SERVICE_STOP_POLLS = 30;    // a gated service stopped for a config change: 6 s
+inline constexpr int UG_GUARD_REMOVE_POLLS = 20;    // the app's guard removal: 4 s
+inline constexpr int UG_UNINSTALL_STOP_POLLS = 50;  // the installer's stop step: 10 s
+inline constexpr int UG_SERVICE_START_POLLS = 10;   // the installer's wait for RUNNING: 2 s
+inline constexpr DWORD UG_GUARD_START_WAIT_MS = 8000;  // the guard's own start wait
 
 // Registers the recovery actions on an open service handle (needs
 // SERVICE_CHANGE_CONFIG). Returns false and leaves GetLastError() set on failure.
@@ -97,35 +109,32 @@ inline bool ug_verify_service_recovery(SC_HANDLE svc, std::wstring* why = nullpt
 inline DWORD ug_service_launch_protected(const wchar_t* name) {
     if (!name || !*name) return 0;
     DWORD level = 0;
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    ug::unique_sc_handle scm(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
     if (scm) {
-        SC_HANDLE svc = OpenServiceW(scm, name, SERVICE_QUERY_CONFIG);
+        ug::unique_sc_handle svc(OpenServiceW(scm.get(), name, SERVICE_QUERY_CONFIG));
         if (svc) {
             // SERVICE_LAUNCH_PROTECTED_INFO holds one DWORD, so a DWORD buffer is
             // the same shape and does not depend on the SDK spelling the struct.
             DWORD value = 0;
             DWORD bytes = 0;
-            if (QueryServiceConfig2W(svc, SERVICE_CONFIG_LAUNCH_PROTECTED,
+            if (QueryServiceConfig2W(svc.get(), SERVICE_CONFIG_LAUNCH_PROTECTED,
                                      reinterpret_cast<LPBYTE>(&value), sizeof(value), &bytes)) {
                 level = value;
             }
-            CloseServiceHandle(svc);
         }
-        CloseServiceHandle(scm);
     }
     if (level == 0) {
         const std::wstring sub = std::wstring(L"SYSTEM\\CurrentControlSet\\Services\\") + name;
-        HKEY key = nullptr;
-        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub.c_str(), 0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
+        ug::unique_reg_key key;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub.c_str(), 0, KEY_QUERY_VALUE, key.put()) == ERROR_SUCCESS) {
             DWORD value = 0;
             DWORD size = sizeof(value);
             DWORD type = 0;
-            if (RegQueryValueExW(key, L"LaunchProtected", nullptr, &type, reinterpret_cast<LPBYTE>(&value),
+            if (RegQueryValueExW(key.get(), L"LaunchProtected", nullptr, &type, reinterpret_cast<LPBYTE>(&value),
                                  &size) == ERROR_SUCCESS &&
                 type == REG_DWORD) {
                 level = value;
             }
-            RegCloseKey(key);
         }
     }
     return level;

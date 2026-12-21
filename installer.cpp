@@ -8,9 +8,13 @@
 #include "aclcheck.h"
 #include "arp.h"
 #include "autostart.h"
+#include "gated.h"
+#include "service_ctl.h"
 #include "servicecfg.h"
 #include "setup_flow.h"
+#include "unique_handle.h"
 #include "version.h"
+#include "winupdate.h"
 
 #include <objbase.h>
 #include <shlobj.h>
@@ -35,7 +39,6 @@ std::wstring app_version() {
     return std::to_wstring(APP_VER_MAJOR) + L"." + std::to_wstring(APP_VER_MINOR) + L"." +
            std::to_wstring(APP_VER_PATCH);
 }
-static const wchar_t* k_service = L"UpdateGateGuard";
 std::wstring app_path() { return g_install_dir + L"\\UpdateGate.exe"; }
 static const wchar_t* k_uninstall_key = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\UpdateGate";
 
@@ -58,76 +61,27 @@ static bool read_resource(int id, std::string& out) {
 }
 
 static bool write_file(const std::wstring& path, const std::string& bytes) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
+    ug::unique_handle h(
+        CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!h) return false;
     DWORD wrote = 0;
-    bool ok = WriteFile(h, bytes.data(), (DWORD)bytes.size(), &wrote, nullptr) != FALSE;
-    CloseHandle(h);
-    return ok;
-}
-
-static bool service_exists() {
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) return false;
-    SC_HANDLE svc = OpenServiceW(scm, k_service, SERVICE_QUERY_STATUS);
-    bool exists = svc != nullptr;
-    if (svc) CloseServiceHandle(svc);
-    CloseServiceHandle(scm);
-    return exists;
-}
-
-static bool service_running() {
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) return false;
-    SC_HANDLE svc = OpenServiceW(scm, k_service, SERVICE_QUERY_STATUS);
-    bool running = false;
-    if (svc) {
-        SERVICE_STATUS st = {};
-        if (QueryServiceStatus(svc, &st)) running = st.dwCurrentState == SERVICE_RUNNING;
-        CloseServiceHandle(svc);
-    }
-    CloseServiceHandle(scm);
-    return running;
+    return WriteFile(h.get(), bytes.data(), (DWORD)bytes.size(), &wrote, nullptr) != FALSE;
 }
 
 bool installed() {
     return GetFileAttributesW(app_path().c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
-static bool query_service_start(const wchar_t* name, DWORD& start_type) {
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) return false;
-    SC_HANDLE svc = OpenServiceW(scm, name, SERVICE_QUERY_CONFIG);
-    bool ok = false;
-    if (svc) {
-        DWORD bytes = 0;
-        QueryServiceConfigW(svc, nullptr, 0, &bytes);
-        std::vector<BYTE> raw(bytes + sizeof(QUERY_SERVICE_CONFIGW));
-        auto* cfg = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(raw.data());
-        if (QueryServiceConfigW(svc, cfg, (DWORD)raw.size(), &bytes)) {
-            start_type = cfg->dwStartType;
-            ok = true;
-        }
-        CloseServiceHandle(svc);
-    }
-    CloseServiceHandle(scm);
-    return ok;
-}
-
 static bool update_service_disabled(const wchar_t* name) {
     DWORD start = 0;
-    return query_service_start(name, start) && start == SERVICE_DISABLED;
+    return ug_service_ctl::start_type(name, start) && start == SERVICE_DISABLED;
 }
 
+// The gated services are the service rows of the one table in gated.h, so the
+// installer cannot disagree with the app about what a locked machine looks like.
 static bool updates_gated() {
-    return update_service_disabled(L"wuauserv") || update_service_disabled(L"UsoSvc") ||
-           update_service_disabled(L"WaaSMedicSvc");
-}
-
-static bool wait_service_running(int tries) {
-    for (int i = 0; i < tries; i++) {
-        if (service_running()) return true;
-        Sleep(200);
+    for (int i = 0; i < k_gated_service_count; i++) {
+        if (update_service_disabled(gated_service(i))) return true;
     }
     return false;
 }
@@ -189,13 +143,13 @@ static void setup_log(const wchar_t* text) {
     // The SYSTEM service trusts this folder; it is created with the explicit
     // SYSTEM/Administrators-only DACL instead of the ProgramData default.
     ug_secure_data_dir(L"C:\\ProgramData\\UpdateGate");
-    HANDLE h = CreateFileW(L"C:\\ProgramData\\UpdateGate\\setup.log", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
+    ug::unique_handle h(CreateFileW(L"C:\\ProgramData\\UpdateGate\\setup.log", FILE_APPEND_DATA,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!h) return;
     std::wstring line = std::wstring(text) + L" err=" + std::to_wstring(GetLastError()) + L"\r\n";
     DWORD wrote = 0;
-    WriteFile(h, line.c_str(), (DWORD)(line.size() * sizeof(wchar_t)), &wrote, nullptr);
-    CloseHandle(h);
+    WriteFile(h.get(), line.c_str(), (DWORD)(line.size() * sizeof(wchar_t)), &wrote, nullptr);
 }
 
 static bool install_service() {
@@ -204,51 +158,35 @@ static bool install_service() {
         setup_log(L"install: refused - service binary path is user-writable");
         return false;
     }
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
-    if (!scm) { setup_log(L"open scm failed"); return false; }
-    std::wstring bin = L"\"" + app_path() + L"\" --svc";
-    bool ok = false;
-    SC_HANDLE svc = CreateServiceW(scm, k_service, L"UpdateGate Update Guard", SERVICE_ALL_ACCESS,
-                                   SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
-                                   bin.c_str(), nullptr, nullptr, nullptr, L"LocalSystem", nullptr);
-    if (svc) {
-        setup_log(L"service created");
-        SERVICE_DESCRIPTIONW desc = {L"Keeps the Windows Update gate closed while UpdateGate is set to block."};
-        ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc);
-        // One registration function for the installer and --install-guard: 1.1.0
-        // registered the failure actions only from the app, so a silent install left
-        // the guard without recovery actions until someone ran --install-guard.
-        std::wstring recovery_why;
-        const bool recovery = ug_set_service_recovery(svc) && ug_verify_service_recovery(svc, &recovery_why);
-        if (!recovery) setup_log((L"register recovery actions failed: " + recovery_why).c_str());
-        const bool started = StartServiceW(svc, 0, nullptr) != FALSE;
-        if (!started) setup_log(L"start service failed");
-        ok = started && recovery;
-        CloseServiceHandle(svc);
-    } else if (GetLastError() == ERROR_SERVICE_EXISTS) {
-        setup_log(L"service exists");
-        SC_HANDLE existing = OpenServiceW(scm, k_service, SERVICE_ALL_ACCESS);
-        if (existing) {
-            bool configured = ChangeServiceConfigW(existing, SERVICE_NO_CHANGE, SERVICE_AUTO_START,
-                                                   SERVICE_NO_CHANGE, bin.c_str(), nullptr, nullptr,
-                                                   nullptr, nullptr, nullptr, nullptr) != FALSE;
-            if (!configured) setup_log(L"reconfigure service failed");
-            std::wstring recovery_why;
-            const bool recovery =
-                ug_set_service_recovery(existing) && ug_verify_service_recovery(existing, &recovery_why);
-            if (!recovery) setup_log((L"register recovery actions failed: " + recovery_why).c_str());
-            if (StartServiceW(existing, 0, nullptr) != FALSE) ok = configured && recovery;
-            else if (GetLastError() == ERROR_SERVICE_ALREADY_RUNNING) ok = configured && recovery;
-            else setup_log(L"start existing service failed");
-            CloseServiceHandle(existing);
-        } else {
-            setup_log(L"open existing service failed");
-        }
-    } else {
-        setup_log(L"create service failed");
-    }
-    CloseServiceHandle(scm);
-    if (ok && !wait_service_running(10)) {
+    ug_service_ctl::install_request request;
+    request.name = GUARD_SERVICE;
+    request.display_name = L"UpdateGate Update Guard";
+    request.description = L"Keeps the Windows Update gate closed while UpdateGate is set to block.";
+    request.bin_path = L"\"" + app_path() + L"\" --svc";
+    // The installer leaves an existing entry's display name alone; the app re-asserts
+    // it. Both end with the name the service was created with.
+    request.reconfigure_display_name = false;
+    // The step log keeps the order it always had: each stage is written as it happens.
+    const ug_service_ctl::install_result installed =
+        ug_service_ctl::install(request, [](const ug_service_ctl::install_result& step) {
+            switch (step.stage) {
+            case ug_service_ctl::install_stage::open_scm: setup_log(L"open scm failed"); break;
+            case ug_service_ctl::install_stage::created: setup_log(L"service created"); break;
+            case ug_service_ctl::install_stage::exists: setup_log(L"service exists"); break;
+            case ug_service_ctl::install_stage::create: setup_log(L"create service failed"); break;
+            case ug_service_ctl::install_stage::open_existing: setup_log(L"open existing service failed"); break;
+            case ug_service_ctl::install_stage::configure: setup_log(L"reconfigure service failed"); break;
+            case ug_service_ctl::install_stage::recovery:
+                setup_log((L"register recovery actions failed: " + step.recovery_why).c_str());
+                break;
+            case ug_service_ctl::install_stage::start:
+                setup_log(step.created ? L"start service failed" : L"start existing service failed");
+                break;
+            case ug_service_ctl::install_stage::none: break;
+            }
+        });
+    bool ok = installed.ok();
+    if (ok && !ug_service_ctl::wait_running(GUARD_SERVICE, UG_SERVICE_START_POLLS)) {
         setup_log(L"service is not running after start");
         ok = false;
     }
@@ -258,54 +196,15 @@ static bool install_service() {
 // Stops the guard service through the SCM and waits for SERVICE_STOPPED. True when
 // the service is not installed or is stopped.
 static bool stop_service() {
-    if (!service_running()) return true;
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) return false;
-    SC_HANDLE svc = OpenServiceW(scm, k_service, SERVICE_STOP | SERVICE_QUERY_STATUS);
-    bool stopped = false;
-    if (svc) {
-        SERVICE_STATUS st = {};
-        ControlService(svc, SERVICE_CONTROL_STOP, &st);
-        for (int i = 0; i < 50; i++) {
-            if (QueryServiceStatus(svc, &st) && st.dwCurrentState == SERVICE_STOPPED) break;
-            Sleep(200);
-        }
-        stopped = QueryServiceStatus(svc, &st) && st.dwCurrentState == SERVICE_STOPPED;
-        CloseServiceHandle(svc);
-    }
-    CloseServiceHandle(scm);
-    return stopped;
+    if (!ug_service_ctl::running(GUARD_SERVICE)) return true;
+    return ug_service_ctl::stop(GUARD_SERVICE, UG_UNINSTALL_STOP_POLLS);
 }
 
 static bool delete_service() {
-    if (!service_exists()) return true;
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
-    if (!scm) return false;
-    SC_HANDLE svc = OpenServiceW(scm, k_service, DELETE | SERVICE_QUERY_STATUS);
-    bool ok = false;
-    if (svc) {
-        ok = DeleteService(svc) != FALSE;
-        CloseServiceHandle(svc);
-    }
-    CloseServiceHandle(scm);
-    return ok;
-}
-
-// PID of the running guard service, 0 when it is not running.
-static DWORD service_process_id() {
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) return 0;
-    SC_HANDLE svc = OpenServiceW(scm, k_service, SERVICE_QUERY_STATUS);
-    DWORD pid = 0;
-    if (svc) {
-        SERVICE_STATUS_PROCESS info = {};
-        DWORD bytes = 0;
-        if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&info), sizeof(info), &bytes))
-            pid = info.dwProcessId;
-        CloseServiceHandle(svc);
-    }
-    CloseServiceHandle(scm);
-    return pid;
+    if (!ug_service_ctl::exists(GUARD_SERVICE)) return true;
+    // The uninstall sequence stopped it in its own reported step, so this only
+    // deletes; the app's --remove-guard stops and deletes in one call.
+    return ug_service_ctl::remove(GUARD_SERVICE, false).ok;
 }
 
 // The Add/Remove Programs entry for the install that just happened. Everything is
@@ -360,6 +259,15 @@ static bool state_file_present(const wchar_t* leaf) {
 // type of wuauserv), and publishes a creeping percentage while the child runs so
 // the window can show a restore that takes a minute instead of freezing on it.
 static const DWORD k_restore_timeout_ms = 120000;
+// How often the restore child is checked, and the progress the window shows while it
+// runs: a creeping percentage between these two bounds, one step per slice.
+static const DWORD k_restore_poll_ms = 1000;
+static const DWORD k_restore_progress_step_ms = 4000;
+static const int k_restore_progress_base = 8;
+static const int k_restore_progress_max = 35;
+// How long the old app and the guard are given to leave after they were stopped.
+static const DWORD k_app_exit_settle_ms = 300;
+static const DWORD k_uninstall_settle_ms = 200;
 
 static bool restore_updates(std::wstring& log, ug_restore_verdict& verdict,
                             const std::function<void(int)>& progress) {
@@ -367,7 +275,7 @@ static bool restore_updates(std::wstring& log, ug_restore_verdict& verdict,
     const bool needed = state_file_present(L"state.ini") || state_file_present(L"snapshot.ini") ||
                         state_file_present(L"snapshot.bak") || updates_gated();
     if (!needed) {
-        verdict.wuauserv_ok = query_service_start(L"wuauserv", verdict.wuauserv_start);
+        verdict.wuauserv_ok = ug_service_ctl::start_type(L"wuauserv", verdict.wuauserv_start);
         return true;
     }
     verdict.attempted = true;
@@ -388,22 +296,22 @@ static bool restore_updates(std::wstring& log, ug_restore_verdict& verdict,
     DWORD wait = WAIT_TIMEOUT;
     DWORD waited = 0;
     while (waited < k_restore_timeout_ms) {
-        wait = WaitForSingleObject(pi.hProcess, 1000);
+        wait = WaitForSingleObject(pi.hProcess, k_restore_poll_ms);
         if (wait != WAIT_TIMEOUT) break;
-        waited += 1000;
+        waited += k_restore_poll_ms;
         if (progress) {
-            int pct = 8 + static_cast<int>(waited / 4000);
-            if (pct > 35) pct = 35;
+            int pct = k_restore_progress_base + static_cast<int>(waited / k_restore_progress_step_ms);
+            if (pct > k_restore_progress_max) pct = k_restore_progress_max;
             progress(pct);
         }
     }
+    ug::unique_handle process(pi.hProcess);
+    ug::unique_handle thread(pi.hThread);
     DWORD code = 1;
-    if (wait == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
-    else TerminateProcess(pi.hProcess, 1);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
+    if (wait == WAIT_OBJECT_0) GetExitCodeProcess(process.get(), &code);
+    else TerminateProcess(process.get(), 1);
     verdict.allow_exit = code;
-    verdict.wuauserv_ok = query_service_start(L"wuauserv", verdict.wuauserv_start);
+    verdict.wuauserv_ok = ug_service_ctl::start_type(L"wuauserv", verdict.wuauserv_start);
     if (wait != WAIT_OBJECT_0 || code != 0) {
         setup_log(L"restore: --allow reported failure");
         log += L"آزادسازی آپدیت‌ها ناموفق بود؛ فایل‌ها حذف نشدند تا بتوانید خطا را بررسی کنید.\r\n";
@@ -422,25 +330,23 @@ static bool restore_updates(std::wstring& log, ug_restore_verdict& verdict,
 // never terminated here, because killing a service process behind the SCM's back
 // leaves the service in a state only a reboot clears.
 static void kill_running_app() {
-    const DWORD service_pid = service_process_id();
+    const DWORD service_pid = ug_service_ctl::process_id(GUARD_SERVICE);
     const DWORD self_pid = GetCurrentProcessId();
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return;
+    ug::unique_handle snap(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+    if (!snap) return;
     PROCESSENTRY32W pe = {};
     pe.dwSize = sizeof(pe);
-    if (Process32FirstW(snap, &pe)) {
+    if (Process32FirstW(snap.get(), &pe)) {
         do {
             if (_wcsicmp(pe.szExeFile, L"UpdateGate.exe") != 0) continue;
             if (pe.th32ProcessID == self_pid || (service_pid != 0 && pe.th32ProcessID == service_pid)) continue;
             DWORD session = 0;
             if (!ProcessIdToSessionId(pe.th32ProcessID, &session) || session == 0) continue;
-            HANDLE proc = OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID);
+            ug::unique_handle proc(OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID));
             if (!proc) continue;
-            TerminateProcess(proc, 0);
-            CloseHandle(proc);
-        } while (Process32NextW(snap, &pe));
+            TerminateProcess(proc.get(), 0);
+        } while (Process32NextW(snap.get(), &pe));
     }
-    CloseHandle(snap);
 }
 
 // Per-account HKCU\...\Run entry, written from the installer so "run at login"
@@ -502,7 +408,7 @@ bool do_install_steps(bool want_service, bool want_shortcut, bool want_login,
     if (!boundary(ug_install_step::close_previous)) return abort_if_cancelled();
     stop_service();
     kill_running_app();
-    Sleep(300);
+    Sleep(k_app_exit_settle_ms);
     delete_service();
     setup_log(L"install: service removed, app stopped");
     if (!boundary(ug_install_step::write_files)) return abort_if_cancelled();
@@ -516,12 +422,12 @@ bool do_install_steps(bool want_service, bool want_shortcut, bool want_login,
     if (read_resource(PAYLOAD_README, readme)) write_file(g_install_dir + L"\\README.txt", readme);
     std::string self;
     {
-        HANDLE h = CreateFileW(module_path().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (h != INVALID_HANDLE_VALUE) {
+        ug::unique_handle h(
+            CreateFileW(module_path().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr));
+        if (h) {
             char buf[65536];
             DWORD got = 0;
-            while (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got) self.append(buf, got);
-            CloseHandle(h);
+            while (ReadFile(h.get(), buf, sizeof(buf), &got, nullptr) && got) self.append(buf, got);
         }
     }
     if (!self.empty()) write_file(g_install_dir + L"\\Uninstall.exe", self);
@@ -563,15 +469,15 @@ bool do_install_steps(bool want_service, bool want_shortcut, bool want_login,
 // An upgrade must land where the old copy is, so the existing Add/Remove Programs
 // entry decides the folder before the wizard draws anything.
 void load_install_dir() {
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, k_uninstall_key, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return;
+    ug::unique_reg_key key;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, k_uninstall_key, 0, KEY_QUERY_VALUE, key.put()) != ERROR_SUCCESS) return;
     wchar_t buf[MAX_PATH] = {};
     DWORD size = sizeof(buf);
     DWORD type = 0;
-    if (RegQueryValueExW(key, L"InstallLocation", nullptr, &type, reinterpret_cast<LPBYTE>(buf), &size) == ERROR_SUCCESS &&
+    if (RegQueryValueExW(key.get(), L"InstallLocation", nullptr, &type, reinterpret_cast<LPBYTE>(buf), &size) ==
+            ERROR_SUCCESS &&
         type == REG_SZ && buf[0])
         g_install_dir = buf;
-    RegCloseKey(key);
 }
 
 bool do_install(std::wstring& log) {
@@ -592,7 +498,7 @@ bool do_uninstall(std::wstring& log, ug_restore_verdict& verdict,
     report(ug_uninstall_step::stop_guard, ug_uninstall_percent(ug_uninstall_step::stop_guard));
     stop_service();
     kill_running_app();
-    Sleep(200);
+    Sleep(k_uninstall_settle_ms);
     report(ug_uninstall_step::delete_service, ug_uninstall_percent(ug_uninstall_step::delete_service));
     if (!delete_service()) {
         log += L"سرویس نگهبان پاک نشد؛ فایل‌ها حذف نشدند تا بتوانید دوباره تلاش کنید.\r\n";
@@ -618,8 +524,8 @@ bool do_uninstall(std::wstring& log, ug_restore_verdict& verdict,
     PROCESS_INFORMATION pi = {};
     std::wstring copy = cleanup;
     if (CreateProcessW(nullptr, copy.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
+        ug::unique_handle process(pi.hProcess);
+        ug::unique_handle thread(pi.hThread);
     }
     report(ug_uninstall_step::done, ug_uninstall_percent(ug_uninstall_step::done));
     setup_log(L"uninstall: complete");

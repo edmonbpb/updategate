@@ -4,6 +4,8 @@
 // ledger and the status.ini the guard publishes.
 #include "state.h"
 
+#include "unique_handle.h"
+
 #include "aclcheck.h"
 #include "restore_handshake.h"
 
@@ -40,15 +42,14 @@ bool ensure_data_dir() {
 std::wstring read_text(const std::wstring& path) {
     // FILE_SHARE_DELETE too: a writer publishes state files by renaming over them, and
     // a reader that held the file without that share mode would make the write fail.
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return {};
+    ug::unique_handle h(CreateFileW(path.c_str(), GENERIC_READ,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!h) return {};
     std::string data;
     char buf[4096];
     DWORD got = 0;
-    while (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got) data.append(buf, got);
-    CloseHandle(h);
+    while (ReadFile(h.get(), buf, sizeof(buf), &got, nullptr) && got) data.append(buf, got);
     int need = MultiByteToWideChar(CP_UTF8, 0, data.c_str(), (int)data.size(), nullptr, 0);
     std::wstring out(need, L'\0');
     MultiByteToWideChar(CP_UTF8, 0, data.c_str(), (int)data.size(), out.data(), need);
@@ -58,28 +59,21 @@ std::wstring read_text(const std::wstring& path) {
 // Reads only the tail of a text file. The window shows the last log line, and
 // rereading a growing guard.log in full every refresh was pure I/O.
 std::wstring read_text_tail(const std::wstring& path, DWORD max_bytes) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return {};
+    ug::unique_handle h(CreateFileW(path.c_str(), GENERIC_READ,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!h) return {};
     LARGE_INTEGER size = {};
-    if (!GetFileSizeEx(h, &size)) {
-        CloseHandle(h);
-        return {};
-    }
+    if (!GetFileSizeEx(h.get(), &size)) return {};
     LONGLONG start = size.QuadPart > max_bytes ? size.QuadPart - max_bytes : 0;
     LARGE_INTEGER offset = {};
     offset.QuadPart = start;
-    if (!SetFilePointerEx(h, offset, nullptr, FILE_BEGIN)) {
-        CloseHandle(h);
-        return {};
-    }
+    if (!SetFilePointerEx(h.get(), offset, nullptr, FILE_BEGIN)) return {};
     std::string data;
     if (size.QuadPart > start) data.reserve((size_t)(size.QuadPart - start));
     char buf[4096];
     DWORD got = 0;
-    while (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got) data.append(buf, got);
-    CloseHandle(h);
+    while (ReadFile(h.get(), buf, sizeof(buf), &got, nullptr) && got) data.append(buf, got);
     int need = MultiByteToWideChar(CP_UTF8, 0, data.c_str(), (int)data.size(), nullptr, 0);
     std::wstring out(need, L'\0');
     MultiByteToWideChar(CP_UTF8, 0, data.c_str(), (int)data.size(), out.data(), need);
@@ -162,14 +156,11 @@ public:
     ledger_lock()
         : handle_(CreateFileW(data_path(L"blocked_tasks.lock").c_str(), GENERIC_READ | GENERIC_WRITE, 0,
                               nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)) {}
-    ~ledger_lock() {
-        if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
-    }
     ledger_lock(const ledger_lock&) = delete;
     ledger_lock& operator=(const ledger_lock&) = delete;
 
 private:
-    HANDLE handle_;
+    ug::unique_handle handle_;
 };
 
 bool ledger_note_disabled(const std::vector<std::wstring>& names) {
@@ -298,8 +289,8 @@ status_file read_status_file() {
             const std::wstring name = value.substr(0, second);
             long long start = 0;
             if (!ug_parse_seconds(value.substr(second + 1), start) || start > SERVICE_DISABLED) continue;
-            for (int i = 0; i < 3; i++) {
-                if (name == k_gated_services[i]) {
+            for (int i = 0; i < k_gated_service_count; i++) {
+                if (name == gated_service(i)) {
                     sf.starts[i] = (DWORD)start;
                     sf.starts_known[i] = true;
                 }
@@ -319,7 +310,8 @@ published_counters read_published_counters() {
 }
 
 bool snapshot_complete(const snapshot& s) {
-    for (const wchar_t* name : k_gated_services) {
+    for (int i = 0; i < k_gated_service_count; i++) {
+        const wchar_t* name = gated_service(i);
         bool found = false;
         for (const auto& [svc_name, start] : s.services) {
             if (svc_name == name && start <= SERVICE_DISABLED) { found = true; break; }
@@ -397,7 +389,8 @@ bool save_snapshot(const snapshot& s) {
 
 snapshot take_snapshot() {
     snapshot s;
-    for (const wchar_t* name : k_gated_services) {
+    for (int i = 0; i < k_gated_service_count; i++) {
+        const wchar_t* name = gated_service(i);
         DWORD start = 0;
         if (service_start_type(name, start)) s.services.push_back({name, start});
     }

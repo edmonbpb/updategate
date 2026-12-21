@@ -5,6 +5,8 @@
 // probes that tell whether Windows is servicing an update right now.
 #pragma once
 
+#include "gated.h"
+
 #include <windows.h>
 #include <map>
 #include <string>
@@ -12,8 +14,9 @@
 
 #define GUARD_SERVICE L"UpdateGateGuard"
 
-// The services the gate owns, in the order --status and the window show them.
-extern const wchar_t* const k_gated_services[3];
+// The services the gate owns and the task folders it tracks are one table in
+// gated.h; gated_service(i) is the service at index i, in the order --status and the
+// window show them.
 
 struct task_info {
     std::wstring name;
@@ -41,10 +44,10 @@ struct reg_value {
 // the three service configs and their states.
 struct scm_snapshot {
     bool queried = false;
-    bool services_known[3] = {false, false, false};
-    DWORD starts[3] = {0, 0, 0};
-    DWORD states[3] = {0, 0, 0};
-    DWORD launch_level[3] = {0, 0, 0};
+    bool services_known[k_gated_service_count] = {false, false, false};
+    DWORD starts[k_gated_service_count] = {0, 0, 0};
+    DWORD states[k_gated_service_count] = {0, 0, 0};
+    DWORD launch_level[k_gated_service_count] = {0, 0, 0};
     bool guard_installed = false;
     bool guard_running = false;
 };

@@ -16,6 +16,11 @@ static ug_balloon_state g_balloon;
 static bool g_tray_added = false;
 static int g_tray_attempts = 0;
 
+// Explorer can be slow to accept the icon right after a login, so the add is retried
+// from a timer instead of sleeping on the UI thread.
+static const UINT k_tray_retry_ms = 500;
+static const int k_tray_attempts = 6;
+
 // The one place this module talks to the shell. The balloon sequence takes it as a
 // callback, so a harness drives the same sequence with a recorder instead of the
 // notification area.
@@ -58,12 +63,12 @@ void tray_add(HWND hwnd) {
     tray_init(hwnd);
     if (tray_try_add()) return;
     g_tray_attempts = 0;
-    SetTimer(hwnd, 2, 500, nullptr);
+    SetTimer(hwnd, 2, k_tray_retry_ms, nullptr);
 }
 
 tray_retry tray_retry_tick() {
     if (tray_try_add()) return tray_retry::added;
-    return ++g_tray_attempts >= 6 ? tray_retry::exhausted : tray_retry::waiting;
+    return ++g_tray_attempts >= k_tray_attempts ? tray_retry::exhausted : tray_retry::waiting;
 }
 
 void tray_remove() {

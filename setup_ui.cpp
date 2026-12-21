@@ -7,7 +7,9 @@
 #include "confirm.h"
 #include "installer.h"
 #include "setup_flow.h"
+#include "ui_common.h"
 #include "uiaccess.h"
+#include "unique_handle.h"
 
 #include <atomic>
 #include <cstdio>
@@ -76,19 +78,24 @@ static ug_restore_verdict g_verdict;
 static ug_confirmer g_confirmer;
 static std::atomic<bool> g_cancel_requested{false};
 static bool g_busy = false;
-static HANDLE g_thread = nullptr;
+static ug::unique_handle g_thread;
 static ug_install_step g_install_phase = ug_install_step::path;
 
-static const Color k_bg(0x0B, 0x0D, 0x10);
-static const Color k_card(0x12, 0x16, 0x1C);
-static const Color k_card_alt(0x17, 0x1C, 0x24);
-static const Color k_border(0x24, 0x2A, 0x34);
-static const Color k_text(0xE7, 0xEB, 0xF1);
-static const Color k_sub(0x8C, 0x95, 0xA4);
-static const Color k_green(0x2B, 0xD5, 0x76);
-static const Color k_red(0xE5, 0x48, 0x4D);
-static const Color k_amber(0xF2, 0xA6, 0x3B);
-static const Color k_dim(0x6C, 0x76, 0x86);
+// The palette and the drawing primitives are shared with the app window; see
+// ui_common.h. The wizard's old k_dim was the app's k_dim_a under another name, so
+// the shared name is used here.
+using ug_ui::k_amber;
+using ug_ui::k_bg;
+using ug_ui::k_border;
+using ug_ui::k_card;
+using ug_ui::k_card_alt;
+using ug_ui::k_dim_a;
+using ug_ui::k_green;
+using ug_ui::k_red;
+using ug_ui::k_sub;
+using ug_ui::k_text;
+using ug_ui::round_rect;
+using ug_ui::fill_round;
 
 enum { PAGE_WELCOME, PAGE_PATH, PAGE_OPTIONS, PAGE_BUSY, PAGE_DONE };
 enum {
@@ -96,44 +103,23 @@ enum {
     ID_CHK_SHORTCUT, ID_CHK_SERVICE, ID_CHK_RUN, ID_CHK_LOGIN
 };
 
-static float S(float v) { return v * g_scale; }
-static RectF R(float x, float y, float w, float h) { return RectF(S(x), S(y), S(w), S(h)); }
-
-static void round_rect(GraphicsPath& p, const RectF& r, float radius) {
-    float d = radius * 2;
-    p.AddArc(r.X, r.Y, d, d, 180.0f, 90.0f);
-    p.AddArc(r.GetRight() - d, r.Y, d, d, 270.0f, 90.0f);
-    p.AddArc(r.GetRight() - d, r.GetBottom() - d, d, d, 0.0f, 90.0f);
-    p.AddArc(r.X, r.GetBottom() - d, d, d, 90.0f, 90.0f);
-    p.CloseFigure();
-}
-
-static void fill_round(Graphics& g, const RectF& r, float radius, const Color& fill, const Color& border) {
-    GraphicsPath p;
-    round_rect(p, r, radius);
-    SolidBrush b(fill);
-    g.FillPath(&b, &p);
-    if (border.GetA() > 0) {
-        Pen pen(border, 1.0f);
-        g.DrawPath(&pen, &p);
-    }
-}
+static float S(float v) { return ug_ui::scale_px(v, g_scale); }
+static RectF R(float x, float y, float w, float h) { return ug_ui::scaled_rect(x, y, w, h, g_scale); }
 
 static void label(Graphics& g, const std::wstring& text, const RectF& r, float size, const Color& color,
                   bool bold = false, bool rtl = false, StringAlignment align = StringAlignmentNear) {
-    FontFamily family(L"Segoe UI");
-    Font font(&family, size * g_scale, bold ? FontStyleBold : FontStyleRegular, UnitPixel);
-    StringFormat fmt;
-    fmt.SetAlignment(align);
-    if (rtl) fmt.SetFormatFlags(StringFormatFlagsDirectionRightToLeft);
-    SolidBrush brush(color);
-    g.DrawString(text.c_str(), (INT)text.size(), &font, r, &fmt, &brush);
+    ug_ui::label(g, text, r, size, g_scale, color, bold, rtl, align);
 }
 
 static const float k_min_w = 560;   // logical px: the Persian description still wraps inside its card
 static const float k_min_h = 448;   // logical px: header, card and the action row
+static const float k_window_w = 640;  // logical px: the size the wizard opens at
+static const float k_window_h = 448;
+static const float k_narrow_w = 600;  // below this the card padding shrinks
+static const UINT k_confirm_timer_ms = 1000;  // drives the confirmation timeout only
+static const DWORD k_thread_wait_ms = 5000;   // how long the window waits for its worker to end
 
-static float pad_for(float w) { return w < 600 ? 20.0f : 24.0f; }
+static float pad_for(float w) { return w < k_narrow_w ? 20.0f : 24.0f; }
 
 struct geometry {
     RectF card, next, cancel, browse, chk[4];
@@ -288,14 +274,7 @@ static const wchar_t* control_name(int page, int id) {
     }
 }
 
-static void focus_ring(Graphics& g, const RectF& r) {
-    float inset = 3.0f * g_scale;
-    RectF ring(r.X - inset, r.Y - inset, r.Width + inset * 2, r.Height + inset * 2);
-    GraphicsPath path;
-    round_rect(path, ring, 13 * g_scale);
-    Pen pen(Color(0x4C, 0x8D, 0xF6), 2.0f * g_scale);
-    g.DrawPath(&pen, &path);
-}
+static void focus_ring(Graphics& g, const RectF& r) { ug_ui::focus_ring(g, r, 13, g_scale, ug_ui::k_blue); }
 
 static void draw_checkbox(Graphics& g, const RectF& r, bool on) {
     fill_round(g, r, 6 * g_scale, on ? k_green : k_card_alt, on ? Color(0, 0, 0, 0) : k_border);
@@ -343,7 +322,7 @@ static void paint_dc(HDC dc, float w, float h) {
     if (g_page <= PAGE_OPTIONS) {
         wchar_t counter[64];
         wsprintfW(counter, L"مرحله %d از 3", g_page + 1);
-        label(g, counter, R(geo.card.X + geo.card.Width - 200, 18, 200, 20), 11, k_dim, false, true,
+        label(g, counter, R(geo.card.X + geo.card.Width - 200, 18, 200, 20), 11, k_dim_a, false, true,
               StringAlignmentFar);
     }
 
@@ -365,16 +344,16 @@ static void paint_dc(HDC dc, float w, float h) {
                 label(g, L"UpdateGate از قبل نصب شده است", R(x, 100, cw, 34), 19, k_text, true, true, StringAlignmentFar);
                 label(g, L"اگر می‌خواهید پاکش کنید، دکمه‌ی قرمز را بزنید. با حذف نصب، آپدیت‌های ویندوز آزاد می‌شوند و سرویس نگهبان پاک می‌شود.",
                       R(x, 146, cw, 54), 12.5f, k_sub, false, true, StringAlignmentFar);
-                label(g, L"مسیر نصب فعلی", R(x, 212, cw, 18), 11, k_dim, false, true, StringAlignmentFar);
+                label(g, L"مسیر نصب فعلی", R(x, 212, cw, 18), 11, k_dim_a, false, true, StringAlignmentFar);
                 label(g, g_install_dir, R(x, 238, cw, 20), 12, k_sub, false, false, StringAlignmentFar);
             }
         } else {
             label(g, L"به UpdateGate خوش آمدید", R(x, 100, cw, 34), 20, k_text, true, true, StringAlignmentFar);
             label(g, L"این نصب‌کننده برنامه را روی این سیستم نصب می‌کند. بعد از نصب با یک دکمه می‌توانید آپدیت‌های ویندوز را قفل یا آزاد کنید و یک سرویس نگهبان هم اجازه نمی‌دهد ویندوز قفل را بشکند.",
                   R(x, 144, cw, 86), 12.5f, k_sub, false, true, StringAlignmentFar);
-            label(g, L"نسخه " + app_version(), R(x, 240, cw, 18), 11, k_dim, false, true, StringAlignmentFar);
-            label(g, L"فضای لازم: حدود 0.5 مگابایت", R(x, 262, cw, 18), 11, k_dim, false, true, StringAlignmentFar);
-            label(g, L"مسیر نصب: " + g_install_dir, R(x, 284, cw, 18), 11, k_dim, false, false, StringAlignmentFar);
+            label(g, L"نسخه " + app_version(), R(x, 240, cw, 18), 11, k_dim_a, false, true, StringAlignmentFar);
+            label(g, L"فضای لازم: حدود 0.5 مگابایت", R(x, 262, cw, 18), 11, k_dim_a, false, true, StringAlignmentFar);
+            label(g, L"مسیر نصب: " + g_install_dir, R(x, 284, cw, 18), 11, k_dim_a, false, false, StringAlignmentFar);
         }
     } else if (g_page == PAGE_PATH) {
         label(g, L"پوشه‌ی نصب", R(x, 100, cw, 30), 17, k_text, true, true, StringAlignmentFar);
@@ -384,7 +363,7 @@ static void paint_dc(HDC dc, float w, float h) {
         fill_round(g, box, 10 * g_scale, k_card_alt, k_border);
         label(g, g_install_dir, RectF(box.X + S(14), box.Y + S(17), box.Width - S(190), S(22)), 12, k_text, false,
               false, StringAlignmentNear);
-        label(g, L"حدود 0.5 مگابایت فضا لازم است.", R(x, 262, cw, 18), 11, k_dim, false, true, StringAlignmentFar);
+        label(g, L"حدود 0.5 مگابایت فضا لازم است.", R(x, 262, cw, 18), 11, k_dim_a, false, true, StringAlignmentFar);
     } else if (g_page == PAGE_OPTIONS) {
         label(g, L"گزینه‌های نصب", R(x, 100, cw, 30), 17, k_text, true, true, StringAlignmentFar);
         const wchar_t* rows[4] = {L"ساخت شورتکات در منوی استارت", L"نصب سرویس نگهبان برای محافظت دائمی",
@@ -409,15 +388,15 @@ static void paint_dc(HDC dc, float w, float h) {
         label(g, pct, R(x, 216, cw, 20), 11, k_sub, false, true, StringAlignmentFar);
         if (g_job.removing) {
             label(g, L"حذف نصب یک مرحله‌ی واحد است و لغو ندارد؛ نتیجه‌ی تأییدشده در پایان نشان داده می‌شود.",
-                  R(x, 240, cw, 44), 11.5f, k_dim, false, true, StringAlignmentFar);
+                  R(x, 240, cw, 44), 11.5f, k_dim_a, false, true, StringAlignmentFar);
         } else if (g_cancel_requested.load()) {
-            label(g, L"در حال لغو…", R(x, 240, cw, 20), 11.5f, k_dim, false, true, StringAlignmentFar);
+            label(g, L"در حال لغو…", R(x, 240, cw, 20), 11.5f, k_dim_a, false, true, StringAlignmentFar);
         } else if (busy_cancel_possible()) {
-            label(g, L"لغو تا پیش از نوشتن فایل‌ها امن است.", R(x, 240, cw, 20), 11.5f, k_dim, false, true,
+            label(g, L"لغو تا پیش از نوشتن فایل‌ها امن است.", R(x, 240, cw, 20), 11.5f, k_dim_a, false, true,
                   StringAlignmentFar);
         } else {
             label(g, L"لغو دیگر ممکن نیست: نسخه‌ی قبلی پاک شده و باید این نصب کامل شود.",
-                  R(x, 240, cw, 44), 11.5f, k_dim, false, true, StringAlignmentFar);
+                  R(x, 240, cw, 44), 11.5f, k_dim_a, false, true, StringAlignmentFar);
         }
     } else {
         if (g_removing) {
@@ -443,9 +422,9 @@ static void paint_dc(HDC dc, float w, float h) {
             label(g, L"نصب کامل شد", R(x, 104, cw, 34), 20, k_green, true, true, StringAlignmentFar);
             label(g, L"UpdateGate نصب شد و از منوی استارت هم اجرا می‌شود.", R(x, 146, cw, 44), 12.5f, k_sub,
                   false, true, StringAlignmentFar);
-            label(g, g_install_dir, R(x, 174, cw, 20), 11.5f, k_dim, false, false, StringAlignmentFar);
+            label(g, g_install_dir, R(x, 174, cw, 20), 11.5f, k_dim_a, false, false, StringAlignmentFar);
             if (opt_service)
-                label(g, L"سرویس نگهبان فعال است و قفل را نگه می‌دارد.", R(x, 200, cw, 20), 11.5f, k_dim,
+                label(g, L"سرویس نگهبان فعال است و قفل را نگه می‌دارد.", R(x, 200, cw, 20), 11.5f, k_dim_a,
                       false, true, StringAlignmentFar);
         } else {
             label(g, L"نصب کامل نشد", R(x, 104, cw, 34), 20, k_red, true, true, StringAlignmentFar);
@@ -492,7 +471,7 @@ static void paint_dc(HDC dc, float w, float h) {
         draw_button(g, cancel, L"انصراف", k_card, k_text, true);
         if (g_has_focus && g_focus == ID_CANCEL) focus_ring(g, cancel);
     } else if (!g_job.removing && !g_cancel_requested.load()) {
-        label(g, L"این مرحله قابل لغو نیست", R(geo.card.X, geo.next.Y + 8, 300, 28), 11.5f, k_dim, false, true,
+        label(g, L"این مرحله قابل لغو نیست", R(geo.card.X, geo.next.Y + 8, 300, 28), 11.5f, k_dim_a, false, true,
               StringAlignmentNear);
     }
 }
@@ -605,7 +584,7 @@ static void start_job(bool removing) {
     g_busy = true;
     InvalidateRect(g_hwnd, nullptr, TRUE);
     UpdateWindow(g_hwnd);
-    g_thread = CreateThread(nullptr, 0, setup_worker, nullptr, 0, nullptr);
+    g_thread.reset(CreateThread(nullptr, 0, setup_worker, nullptr, 0, nullptr));
     // Without a thread the work still runs and still reports; the window would just
     // stop repainting for as long as it takes, which is the old behaviour, not a hang.
     if (!g_thread) setup_worker(nullptr);
@@ -695,7 +674,7 @@ static LRESULT WINAPI proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CREATE:
         sync_focus(hwnd);
         // Drives the confirmation timeout only; progress arrives as messages.
-        SetTimer(hwnd, 1, 1000, nullptr);
+        SetTimer(hwnd, 1, k_confirm_timer_ms, nullptr);
         return 0;
     case WM_TIMER:
         if (g_confirmer.expired(static_cast<long long>(GetTickCount64()))) InvalidateRect(hwnd, nullptr, FALSE);
@@ -745,9 +724,8 @@ static LRESULT WINAPI proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_SETUP_DONE: {
         if (g_thread) {
-            WaitForSingleObject(g_thread, 5000);
-            CloseHandle(g_thread);
-            g_thread = nullptr;
+            WaitForSingleObject(g_thread.get(), k_thread_wait_ms);
+            g_thread.reset();
         }
         g_busy = false;
         g_percent = 100;
@@ -797,9 +775,8 @@ static LRESULT WINAPI proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_DESTROY:
         if (g_thread) {
-            WaitForSingleObject(g_thread, 5000);
-            CloseHandle(g_thread);
-            g_thread = nullptr;
+            WaitForSingleObject(g_thread.get(), k_thread_wait_ms);
+            g_thread.reset();
         }
         ug_acc_shutdown();
         PostQuitMessage(0);
@@ -827,15 +804,12 @@ int run_gui() {
     const DWORD style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME | WS_POPUP;
     const UINT dpi = GetDpiForSystem();
     g_scale = dpi / 96.0f;
-    RECT rc = {0, 0, (LONG)(640 * g_scale), (LONG)(448 * g_scale)};
+    RECT rc = {0, 0, (LONG)(k_window_w * g_scale), (LONG)(k_window_h * g_scale)};
     AdjustWindowRectExForDpi(&rc, style, FALSE, 0, dpi);
     g_hwnd = CreateWindowExW(0, L"UpdateGateSetup", L"نصب UpdateGate", style, CW_USEDEFAULT, CW_USEDEFAULT,
                              rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, wc.hInstance, nullptr);
     if (!g_hwnd) return 1;
-    BOOL dark = TRUE;
-    DwmSetWindowAttribute(g_hwnd, 20, &dark, sizeof(dark));
-    DWORD corners = 2;
-    DwmSetWindowAttribute(g_hwnd, 33, &corners, sizeof(corners));
+    ug_ui::apply_dark_frame(g_hwnd);
     ShowWindow(g_hwnd, SW_SHOWDEFAULT);
     UpdateWindow(g_hwnd);
     SetFocus(g_hwnd);

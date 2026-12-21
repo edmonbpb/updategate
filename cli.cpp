@@ -145,14 +145,14 @@ static std::wstring status_report(bool compact, bool force_full = false) {
     // cannot disagree about the same machine.
     const scm_snapshot live = query_scm_snapshot(true);
     mode_input in;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < k_gated_service_count; i++) {
         in.known[i] = live.services_known[i];
         in.starts[i] = live.starts[i];
         in.launch_level[i] = live.launch_level[i];
         if (!in.known[i] && fast && sf.starts_known[i]) {
             in.known[i] = true;
             in.starts[i] = sf.starts[i];
-            in.launch_level[i] = (i == 2 && sf.medic_protected) ? 1 : 0;
+            in.launch_level[i] = (i == k_gated_medic_index && sf.medic_protected) ? 1 : 0;
         }
     }
     if (fast) {
@@ -195,11 +195,11 @@ static std::wstring status_report(bool compact, bool force_full = false) {
         for (const auto& item : sf.alert_items) line += L" " + item;
         out += line + L"\r\n";
     }
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < k_gated_service_count; i++) {
         const bool live_known = live.services_known[i];
         const bool known = live_known || (fast && sf.starts_known[i]);
         const DWORD start = live_known ? live.starts[i] : sf.starts[i];
-        std::wstring line = std::wstring(k_gated_services[i]) + L": ";
+        std::wstring line = std::wstring(gated_service(i)) + L": ";
         if (!known) {
             line += L"state unknown";
         } else {
@@ -211,7 +211,7 @@ static std::wstring status_report(bool compact, bool force_full = false) {
         if (launch_level != 0) {
             line += L" (launch-protected, level " + std::to_wstring(launch_level) +
                     L": the service manager refuses to change it, even for SYSTEM)";
-        } else if (!live_known && i == 2 && sf.medic_protected) {
+        } else if (!live_known && i == k_gated_medic_index && sf.medic_protected) {
             line += L" (launch-protected: the service manager refuses to change it, even for SYSTEM)";
         }
         out += line + L"\r\n";

@@ -7,7 +7,9 @@
 #include "aclcheck.h"
 #include "log.h"
 #include "proc.h"
+#include "service_ctl.h"
 #include "servicecfg.h"
+#include "unique_handle.h"
 
 #include <cwctype>
 #include <map>
@@ -52,23 +54,7 @@ bool service_start_type(const wchar_t* name, DWORD& start_type) {
         return false;
     }
 #endif
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) return false;
-    SC_HANDLE svc = OpenServiceW(scm, name, SERVICE_QUERY_CONFIG);
-    bool ok = false;
-    if (svc) {
-        DWORD bytes = 0;
-        QueryServiceConfigW(svc, nullptr, 0, &bytes);
-        std::vector<BYTE> raw(bytes + sizeof(QUERY_SERVICE_CONFIGW));
-        auto* cfg = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(raw.data());
-        if (QueryServiceConfigW(svc, cfg, (DWORD)raw.size(), &bytes)) {
-            start_type = cfg->dwStartType;
-            ok = true;
-        }
-        CloseServiceHandle(svc);
-    }
-    CloseServiceHandle(scm);
-    return ok;
+    return ug_service_ctl::start_type(name, start_type);
 }
 
 // One place for the launch-protection query, so a harness can present its own SCM
@@ -138,26 +124,27 @@ static bool registry_fallback(const wchar_t* name, DWORD start_type, DWORD* erro
 }
 
 bool set_service_start(const wchar_t* name, DWORD start_type, DWORD* error) {
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    ug::unique_sc_handle scm(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
     if (!scm) {
         if (error) *error = GetLastError();
         return false;
     }
-    SC_HANDLE svc = OpenServiceW(scm, name, SERVICE_CHANGE_CONFIG | SERVICE_STOP | SERVICE_QUERY_STATUS);
+    ug::unique_sc_handle svc(
+        OpenServiceW(scm.get(), name, SERVICE_CHANGE_CONFIG | SERVICE_STOP | SERVICE_QUERY_STATUS));
     bool ok = false;
     DWORD scm_error = 0;
     if (!svc) {
         scm_error = GetLastError();
     } else {
         SERVICE_STATUS st = {};
-        if (QueryServiceStatus(svc, &st) && st.dwCurrentState != SERVICE_STOPPED) {
-            ControlService(svc, SERVICE_CONTROL_STOP, &st);
-            for (int i = 0; i < 30; i++) {
-                if (QueryServiceStatus(svc, &st) && st.dwCurrentState == SERVICE_STOPPED) break;
-                Sleep(200);
+        if (QueryServiceStatus(svc.get(), &st) && st.dwCurrentState != SERVICE_STOPPED) {
+            ControlService(svc.get(), SERVICE_CONTROL_STOP, &st);
+            for (int i = 0; i < UG_SERVICE_STOP_POLLS; i++) {
+                if (QueryServiceStatus(svc.get(), &st) && st.dwCurrentState == SERVICE_STOPPED) break;
+                Sleep(UG_SERVICE_POLL_MS);
             }
         }
-        ok = ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, start_type, SERVICE_NO_CHANGE, nullptr,
+        ok = ChangeServiceConfigW(svc.get(), SERVICE_NO_CHANGE, start_type, SERVICE_NO_CHANGE, nullptr,
                                   nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) != FALSE;
 #ifdef UPDATEGATE_HARNESS
         if (g_harness_scm_denied) {
@@ -166,9 +153,7 @@ bool set_service_start(const wchar_t* name, DWORD start_type, DWORD* error) {
         }
 #endif
         if (!ok) scm_error = GetLastError();
-        CloseServiceHandle(svc);
     }
-    CloseServiceHandle(scm);
     if (ok) return true;
     if (scm_error == ERROR_ACCESS_DENIED && start_type == SERVICE_DISABLED && launch_protected(name) != 0) {
         return registry_fallback(name, start_type, error);
@@ -201,13 +186,11 @@ bool force_service_start(const wchar_t* name, DWORD start, DWORD* error) {
 
 bool start_service(const wchar_t* name) {
     if (!ug_is_safe_service_name(name)) return false;
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    ug::unique_sc_handle scm(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
     if (!scm) return false;
-    SC_HANDLE svc = OpenServiceW(scm, name, SERVICE_START);
-    bool ok = false;
-    if (svc) { ok = StartServiceW(svc, 0, nullptr) != FALSE; CloseServiceHandle(svc); }
-    CloseServiceHandle(scm);
-    return ok;
+    ug::unique_sc_handle svc(OpenServiceW(scm.get(), name, SERVICE_START));
+    if (!svc) return false;
+    return StartServiceW(svc.get(), 0, nullptr) != FALSE;
 }
 
 // The four wrappers below are the only places the engine changes the machine's
@@ -248,17 +231,12 @@ service_restore classify_service_restore(bool known, DWORD measured, DWORD reque
 
 // Folder prefixes that belong to Windows Update. schtasks reports one row per
 // trigger, so the folder list is the only thing that decides coverage; the
-// enumeration below counts every task name once.
-static const wchar_t* const k_tracked_task_folders[] = {
-    L"\\Microsoft\\Windows\\UpdateOrchestrator\\",
-    L"\\Microsoft\\Windows\\WindowsUpdate\\",
-    L"\\Microsoft\\Windows\\WaaSMedic\\",
-    L"\\Microsoft\\Windows\\InstallService\\",
-};
-
+// enumeration below counts every task name once. The folders are the task_folder
+// rows of the one table in gated.h, next to the services they belong to.
 bool is_tracked_task(const std::wstring& name) {
-    for (const wchar_t* folder : k_tracked_task_folders) {
-        if (name.rfind(folder, 0) == 0) return true;
+    for (const gated_item& item : k_gated_items) {
+        if (item.kind != gated_kind::task_folder) continue;
+        if (name.rfind(item.path, 0) == 0) return true;
     }
     return false;
 }
@@ -363,34 +341,30 @@ static const wchar_t* AU_KEY = L"SOFTWARE\\Policies\\Microsoft\\Windows\\Windows
 
 reg_value reg_read_dword(HKEY root, const wchar_t* sub, const wchar_t* name) {
     reg_value rv = {false, 0};
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(root, sub, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return rv;
+    ug::unique_reg_key key;
+    if (RegOpenKeyExW(root, sub, 0, KEY_QUERY_VALUE, key.put()) != ERROR_SUCCESS) return rv;
     DWORD value = 0, size = sizeof(value), type = 0;
-    if (RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<LPBYTE>(&value), &size) == ERROR_SUCCESS &&
+    if (RegQueryValueExW(key.get(), name, nullptr, &type, reinterpret_cast<LPBYTE>(&value), &size) ==
+            ERROR_SUCCESS &&
         type == REG_DWORD) {
         rv.exists = true;
         rv.value = value;
     }
-    RegCloseKey(key);
     return rv;
 }
 
 bool reg_write_dword(HKEY root, const wchar_t* sub, const wchar_t* name, DWORD value) {
-    HKEY key = nullptr;
-    if (RegCreateKeyExW(root, sub, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+    ug::unique_reg_key key;
+    if (RegCreateKeyExW(root, sub, 0, nullptr, 0, KEY_SET_VALUE, nullptr, key.put(), nullptr) != ERROR_SUCCESS)
         return false;
-    bool ok = RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value),
-                              sizeof(value)) == ERROR_SUCCESS;
-    RegCloseKey(key);
-    return ok;
+    return RegSetValueExW(key.get(), name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value)) ==
+           ERROR_SUCCESS;
 }
 
 [[maybe_unused]] bool reg_delete_value(HKEY root, const wchar_t* sub, const wchar_t* name) {
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(root, sub, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) return false;
-    bool ok = RegDeleteValueW(key, name) == ERROR_SUCCESS;
-    RegCloseKey(key);
-    return ok;
+    ug::unique_reg_key key;
+    if (RegOpenKeyExW(root, sub, 0, KEY_SET_VALUE, key.put()) != ERROR_SUCCESS) return false;
+    return RegDeleteValueW(key.get(), name) == ERROR_SUCCESS;
 }
 
 // Policy values are never written by this version (B4). These wrappers exist only
@@ -438,27 +412,24 @@ reg_value policy_read(const wchar_t* name) {
 // state Windows itself writes around servicing. Keys are read-only here; nothing is
 // changed by asking.
 bool key_exists(HKEY root, const wchar_t* sub) {
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(root, sub, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return false;
-    RegCloseKey(key);
-    return true;
+    ug::unique_reg_key key;
+    return RegOpenKeyExW(root, sub, 0, KEY_QUERY_VALUE, key.put()) == ERROR_SUCCESS;
 }
 
 bool reg_value_text(HKEY root, const wchar_t* sub, const wchar_t* name, std::wstring& out) {
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(root, sub, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return false;
+    ug::unique_reg_key key;
+    if (RegOpenKeyExW(root, sub, 0, KEY_QUERY_VALUE, key.put()) != ERROR_SUCCESS) return false;
     DWORD bytes = 0, type = 0;
     bool ok = false;
-    if (RegQueryValueExW(key, name, nullptr, &type, nullptr, &bytes) == ERROR_SUCCESS &&
+    if (RegQueryValueExW(key.get(), name, nullptr, &type, nullptr, &bytes) == ERROR_SUCCESS &&
         (type == REG_SZ || type == REG_MULTI_SZ) && bytes >= sizeof(wchar_t) && bytes < 65536) {
         std::vector<wchar_t> raw(bytes / sizeof(wchar_t) + 1);
-        if (RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<LPBYTE>(raw.data()), &bytes) ==
+        if (RegQueryValueExW(key.get(), name, nullptr, &type, reinterpret_cast<LPBYTE>(raw.data()), &bytes) ==
             ERROR_SUCCESS) {
             out.assign(raw.data(), bytes / sizeof(wchar_t));
             ok = true;
         }
     }
-    RegCloseKey(key);
     while (!out.empty() && out.back() == L'\0') out.pop_back();
     return ok;
 }
@@ -528,46 +499,42 @@ update_activity hx_detect_update_activity(bool include_tasks) {
 }
 
 
-const wchar_t* const k_gated_services[3] = {L"wuauserv", L"UsoSvc", L"WaaSMedicSvc"};
-
 scm_snapshot query_scm_snapshot(bool include_services) {
     scm_snapshot s;
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    ug::unique_sc_handle scm(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
     if (!scm) return s;
     s.queried = true;
-    SC_HANDLE guard = OpenServiceW(scm, GUARD_SERVICE, SERVICE_QUERY_STATUS);
+    ug::unique_sc_handle guard(OpenServiceW(scm.get(), GUARD_SERVICE, SERVICE_QUERY_STATUS));
     if (guard) {
         s.guard_installed = true;
         SERVICE_STATUS st = {};
-        if (QueryServiceStatus(guard, &st)) s.guard_running = st.dwCurrentState == SERVICE_RUNNING;
-        CloseServiceHandle(guard);
+        if (QueryServiceStatus(guard.get(), &st)) s.guard_running = st.dwCurrentState == SERVICE_RUNNING;
     }
     // status.ini is only trustworthy while its writer is alive; a stopped guard
     // makes a fresh-looking file stale, so the caller asks for live data then.
     if (include_services || !s.guard_running) {
-        for (int i = 0; i < 3; i++) {
-            SC_HANDLE svc = OpenServiceW(scm, k_gated_services[i], SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS);
+        for (int i = 0; i < k_gated_service_count; i++) {
+            ug::unique_sc_handle svc(
+                OpenServiceW(scm.get(), gated_service(i), SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS));
             if (!svc) continue;
             DWORD bytes = 0;
-            QueryServiceConfigW(svc, nullptr, 0, &bytes);
+            QueryServiceConfigW(svc.get(), nullptr, 0, &bytes);
             std::vector<BYTE> raw(bytes + sizeof(QUERY_SERVICE_CONFIGW));
             auto* cfg = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(raw.data());
-            if (QueryServiceConfigW(svc, cfg, (DWORD)raw.size(), &bytes)) {
+            if (QueryServiceConfigW(svc.get(), cfg, (DWORD)raw.size(), &bytes)) {
                 s.starts[i] = cfg->dwStartType;
                 s.services_known[i] = true;
             }
             SERVICE_STATUS st = {};
-            if (QueryServiceStatus(svc, &st)) s.states[i] = st.dwCurrentState;
+            if (QueryServiceStatus(svc.get(), &st)) s.states[i] = st.dwCurrentState;
             if (s.starts[i] == SERVICE_DISABLED) {
                 DWORD level = 0;
                 DWORD got = 0;
-                if (QueryServiceConfig2W(svc, SERVICE_CONFIG_LAUNCH_PROTECTED,
+                if (QueryServiceConfig2W(svc.get(), SERVICE_CONFIG_LAUNCH_PROTECTED,
                                          reinterpret_cast<LPBYTE>(&level), sizeof(level), &got))
                     s.launch_level[i] = level;
             }
-            CloseServiceHandle(svc);
         }
     }
-    CloseServiceHandle(scm);
     return s;
 }

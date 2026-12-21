@@ -3,6 +3,38 @@
 All notable changes to UpdateGate are documented here. Versions come from
 `version.h`; the format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.2.5] - 2026-12-21
+
+Makes the tray balloon of the partial-state alert actually appear. 1.2.4 opened the episode
+and recorded the announcement, but the balloon was closed before the shell rendered it, so
+the alert reached the window and the log and never reached the screen.
+
+### Fixed
+
+- The tray balloon never rendered. `tray.cpp` sent a second `NIM_MODIFY` with an empty
+  `szInfo` immediately after the one carrying `NIF_INFO`, "so a later `NIM_MODIFY` does not
+  re-show an old alert". On Windows 11 that second call closes the balloon before it is
+  drawn: `Shell_NotifyIcon` returned TRUE for both calls, `alert.ack` was written, and no
+  balloon appeared. The clear was not needed for its stated purpose either — only a
+  `NIM_MODIFY` that carries `NIF_INFO` shows a balloon, so text left in the icon's record
+  cannot re-show itself. The record is now emptied only on the two events that end a
+  balloon: the person interacting with the icon, and the icon going away.
+
+### Added
+
+- `tray_balloon.h`: the balloon sequence (announce, dismiss, shutdown) with the shell call
+  injected, so the only `Shell_NotifyIcon` call site in the module is the one the sequence
+  is given. A new episode replaces the balloon in place with one call and no clear before
+  it; a repeat of the episode already on screen sends nothing; a refused call is not
+  remembered, so the same episode can be retried.
+- `tests/test_tray_balloon.cpp` (34 checks): records the call sequence instead of trusting
+  the return value, which was TRUE in 1.2.4 for the call that broke the balloon. It asserts
+  that one episode is exactly one call carrying `NIF_INFO` and its text, that nothing
+  follows it, that a second episode replaces the balloon in place, and that the record is
+  emptied only on the two documented events. Against the 1.2.4 sequence it fails 11 checks.
+  All 19 harnesses: 1,999 checks, 0 failures (2,009 in CI, where the scratch-service case is
+  not skipped).
+
 ## [1.2.4] - 2026-12-21
 
 Makes the partial-state alert of 1.2.3 actually reachable. The episode was announced in the

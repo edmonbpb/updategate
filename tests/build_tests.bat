@@ -29,6 +29,12 @@ if errorlevel 1 exit /b 1
 tray_log_harness.exe
 if errorlevel 1 exit /b 1
 
+echo === test_tray_balloon (the balloon sequence: one call per episode, no immediate clear)
+cl %BASE% test_tray_balloon.cpp /link /SUBSYSTEM:CONSOLE /OUT:test_tray_balloon.exe
+if errorlevel 1 exit /b 1
+test_tray_balloon.exe
+if errorlevel 1 exit /b 1
+
 echo === restore_harness (retry and convergence policy)
 cl %BASE% /DUPDATEGATE_HARNESS restore_harness.cpp /link /SUBSYSTEM:CONSOLE /OUT:restore_harness.exe %LIBS%
 if errorlevel 1 exit /b 1

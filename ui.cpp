@@ -904,7 +904,7 @@ static void alert_poll(HWND hwnd) {
     // this process cannot write to costs the next session's memory, not a balloon
     // every fifteen seconds.
     announced = status.alert_since;
-    if (tray_notify(L"UpdateGate", text.c_str())) partial_alert_mark_announced(status.alert_since);
+    if (tray_notify(status.alert_since, L"UpdateGate", text.c_str())) partial_alert_mark_announced(status.alert_since);
 }
 
 static void hide_to_tray(HWND hwnd) {

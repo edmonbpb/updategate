@@ -3,6 +3,25 @@
 All notable changes to UpdateGate are documented here. Versions come from
 `version.h`; the format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- The partial-state alert episode never opened. The guard reloads `partial_alert.ini` on
+  every enforcement pass and only saves it when the state changed, but the pass counter
+  was advanced without marking the state changed, so the counter restarted at zero every
+  pass and never reached the threshold: `status.ini` published `mode=partial` with its
+  item and reason, while no `intervention kind=partial-alert` line, no banner and no tray
+  notification ever appeared. Every counter mutation now marks the state changed, and the
+  reset on a complete pass is written too, so a run of partial passes that ended below the
+  threshold cannot make the next partial pass open an episode one pass early. The guard's
+  load -> step -> save pass moved into `alert.cpp` (`partial_alert_pass`) so the regression
+  harness drives the same cycle the guard runs.
+- `status.ini` could keep a superseded measurement: the publisher skipped a write when the
+  text matched an in-memory copy of what it had written before, even after another process
+  (the app's `--status --full`, the CLI) had written a different text. The file itself is
+  now the only authority on whether a republish is needed.
+
 ## [1.2.3] - 2026-12-21
 
 Closes the launch-protection gap that let a Windows servicing reset of `WaaSMedicSvc` go unnoticed for

@@ -5,6 +5,7 @@
 // replace as every other state file.
 #include "alert.h"
 
+#include "log.h"
 #include "restore_handshake.h"
 #include "state.h"
 
@@ -24,26 +25,58 @@ partial_alert_decision partial_alert_step(partial_alert_state& state, bool parti
             step.cleared = true;
             step.changed = true;
         }
-        state.consecutive = 0;
-        return step;
-    }
-    if (state.consecutive < 1000000) state.consecutive++;
-    if (!state.episode) {
-        if (state.consecutive > k_partial_alert_after_passes) {
-            state.episode = true;
-            state.since = now;
-            state.items = items;
-            step.opened = true;
+        // The counter is state too: a run of partial passes that ended without an
+        // episode leaves a number on disk, and a reset that is not written would
+        // make the next partial pass open an episode one pass early.
+        if (state.consecutive != 0) {
+            state.consecutive = 0;
             step.changed = true;
         }
         return step;
     }
-    // The banner names what is wrong now, not what was wrong when the episode
-    // opened: a second item joining the same episode must show up.
-    if (state.items != items) {
-        state.items = items;
+    if (state.episode) {
+        // Inside an open episode the counter is bookkeeping: the threshold has
+        // already been crossed, so advancing it must not rewrite the file on every
+        // pass. What this branch persists is the item list, because the banner names
+        // what is wrong now, not what was wrong when the episode opened.
+        if (state.consecutive < 1000000) state.consecutive++;
+        if (state.items != items) {
+            state.items = items;
+            step.changed = true;
+        }
+        return step;
+    }
+    // No episode yet: the counter is the whole state, and the guard reloads this
+    // file on every pass, so a counter kept only in memory restarts at zero and the
+    // threshold is never reached (the 1.2.3 defect: the episode never opened).
+    if (state.consecutive < 1000000) {
+        state.consecutive++;
         step.changed = true;
     }
+    if (state.consecutive > k_partial_alert_after_passes) {
+        state.episode = true;
+        state.since = now;
+        state.items = items;
+        step.opened = true;
+    }
+    return step;
+}
+
+partial_alert_decision partial_alert_pass(bool partial, const std::vector<std::wstring>& items,
+                                          long long now) {
+    partial_alert_state state = load_partial_alert();
+    const partial_alert_decision step = partial_alert_step(state, partial, items, now);
+    if (step.changed && !save_partial_alert(state)) {
+        log_line(L"guard: the partial-state alert could not be recorded");
+    }
+    if (step.opened) {
+        log_intervention(L"partial-alert", L"mode:partial");
+        std::wstring detail = L"guard: partial state persisted for " + std::to_wstring(state.consecutive) +
+                              L" enforcement passes:";
+        for (const auto& item : state.items) detail += L" " + item;
+        log_line(detail.c_str());
+    }
+    if (step.cleared) log_line(L"guard: partial state cleared; the alert episode is over");
     return step;
 }
 

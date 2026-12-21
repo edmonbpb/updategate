@@ -27,9 +27,18 @@ struct partial_alert_decision {
 
 // One enforcement pass. Pure: the caller measures, this decides. An episode opens
 // once per run of partial passes, so a condition that persists for hours is one
-// line and one notification, not one per pass.
+// line and one notification, not one per pass. Every mutation of the state marks it
+// changed: the guard reloads the file on each pass, so a counter that is only kept
+// in memory restarts at zero and the threshold is never reached.
 partial_alert_decision partial_alert_step(partial_alert_state& state, bool partial,
                                       const std::vector<std::wstring>& items, long long now);
+
+// One guard pass over the persisted episode: load, step, save when the state
+// changed, and write the one intervention line an opening episode produces. The
+// guard calls this, and so does the regression harness, so the load -> step -> save
+// cycle the product runs is the cycle the test runs.
+partial_alert_decision partial_alert_pass(bool partial, const std::vector<std::wstring>& items,
+                                          long long now);
 
 partial_alert_state load_partial_alert();
 bool save_partial_alert(const partial_alert_state& state);

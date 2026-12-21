@@ -196,14 +196,22 @@ The installer accepts `--install` and `--uninstall` for silent, windowless opera
 ## Build
 
 ```bat
-build.bat          :: compiles UpdateGate.exe (needs the MSVC environment)
-build_setup.bat    :: compiles UpdateGateSetup.exe, embedding the app + icons + README
+build.bat          :: builds UpdateGate.exe
+build_setup.bat    :: builds UpdateGateSetup.exe, embedding the app + icons + README
 ```
 
 Both scripts call `vs_env.bat` first, which finds the MSVC toolchain through `vswhere` (Visual
-Studio 2022 / Build Tools) and falls back to the usual install paths. The compiler runs with
-`/W4 /WX` and no `/wd` suppressions at all: any warning fails the build. Both translation units
-compile clean at that setting (`cl /W4 /WX /c` on each). `version.h` is the only version source: it drives the
+Studio 2022 / Build Tools) and falls back to the usual install paths, then drive the CMake project
+(`CMakeLists.txt` with `CMakePresets.json`) and copy the images to the repository root. The compiler
+runs with `/W4 /WX` and no `/wd` suppressions at all: any warning fails the build, and every module
+compiles clean at that setting. The same project builds from a shell with CMake on `PATH`:
+
+```bat
+cmake --preset windows-x64
+cmake --build --preset release
+```
+
+`version.h` is the only version source: it drives the
 `VERSIONINFO` resource in both executables, the Add/Remove Programs `DisplayVersion`, and the
 wizard's version line.
 
@@ -345,8 +353,20 @@ The guard runs the same executable with `--svc`, registered as:
 
 | File | Purpose |
 | --- | --- |
-| `updategate.cpp` | The app: service and task control, snapshot/restore, guard loop, CLI, GDI+ UI, tray. |
-| `setup.cpp` | The installer wizard: install/uninstall, service registration, shortcut, ARP entry. |
+| `proc.{h,cpp}` | Process plumbing: this image's own path, the guard's stop flag, child-process capture. |
+| `winupdate.{h,cpp}` | Services through the SCM, tracked tasks through `schtasks`, the legacy policy values, update-activity probes. |
+| `state.{h,cpp}` | The administrator-only data folder, the atomic text replace, `state.ini`, `snapshot.ini`, the blocked-task ledger, `status.ini`. |
+| `log.{h,cpp}` | `guard.log`, the intervention trail and console output. |
+| `plan.{h,cpp}` | The pure seam: the block plan and the restore plan computed from a state snapshot, and the task-restore decisions. No I/O, no mutable state. |
+| `engine.{h,cpp}` | One block or allow operation, the mode assessment, and the task counters published in `status.ini`. |
+| `restore.{h,cpp}` | The restore handshake, the progress the guard publishes, and the wait that becomes an exit code. |
+| `guard_service.{h,cpp}` | The service loop, recovery registration, the enforcement pass, and install/remove. |
+| `ui.{h,cpp}` | The window: layout, painting, hit testing, keyboard focus, accessibility annotations, the tray icon and log viewer it owns. |
+| `tray.{h,cpp}` | The notification-area icon and its two-item menu. |
+| `log_window.{h,cpp}` | The in-app log viewer window. |
+| `cli.cpp` | Argument parsing, the `--status` report and the process entry point. |
+| `installer.{h,cpp}` | The installer core: files, guard service, shortcut, ARP entry, restore, install/uninstall steps. |
+| `setup_ui.{h,cpp}` | The installer wizard and its entry point. |
 | `aclcheck.h` | Install-path and state-folder ACL policy, and the task/service name allowlists. |
 | `restore_handshake.h` | The restore request/verdict/progress file formats, their validation, the wait budget and the caller's wait loop. |
 | `servicecfg.h` | Recovery actions and launch-protection queries, shared by the app and the installer. |
@@ -358,10 +378,11 @@ The guard runs the same executable with `--svc`, registered as:
 | `tray_click.h` | The tray notification decoder: legacy mouse messages and the version-4 `NIN_SELECT` / `WM_CONTEXTMENU` forms. |
 | `log_view.h` | The in-app log viewer: the bounded `guard.log` tail read and the open/refresh/close state. |
 | `restore_converge.h` | The `--allow` retry budget and the accounting that decides complete, allowed-with-exceptions or rollback. |
-| `tests/` | The installer/ARP/confirmation, tray/log-viewer and restore-convergence harnesses (223 checks) and their build script, run by CI. |
+| `tests/` | The 16 harnesses (1,885 checks: plans and parsers, state, ledger, handshake, status, DPI, UI, accessibility, tray/log, restore) and their one build script, run by CI. |
 | `resource.rc` / `setup.rc` | Icons, manifest, `VERSIONINFO` resources and the installer payload (app, icon, README). |
 | `version.h` | The single version source for the resources, the installer and the ARP entry. |
-| `build.bat` / `build_setup.bat` | One-shot MSVC builds (no project files needed). |
+| `CMakeLists.txt` / `CMakePresets.json` | The project file: both executables, `/W4 /WX`, no `/wd`. |
+| `build.bat` / `build_setup.bat` | Thin wrappers over the CMake project; they copy the images to the repository root. |
 | `icon.ps1` / `tray_icon.ps1` | Regenerate the multi-size icons from code. |
 | `.github/workflows/build.yml` | CI: build, `/W4 /WX` gate, CLI smoke test, SHA-256 artifact. |
 | `.github/workflows/release.yml` | Tag releases with `SHA256SUMS` attached. |

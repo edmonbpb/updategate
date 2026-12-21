@@ -1,0 +1,41 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "windows-x64",
+      "displayName": "Windows x64, Release, /W4 /WX",
+      "description": "Builds UpdateGate.exe and UpdateGateSetup.exe with the warning gate on.",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "release",
+      "displayName": "Both executables",
+      "configurePreset": "windows-x64",
+      "configuration": "Release"
+    },
+    {
+      "name": "app",
+      "displayName": "UpdateGate.exe",
+      "configurePreset": "windows-x64",
+      "configuration": "Release",
+      "targets": ["UpdateGate"]
+    },
+    {
+      "name": "setup",
+      "displayName": "UpdateGateSetup.exe (builds the app first)",
+      "configurePreset": "windows-x64",
+      "configuration": "Release",
+      "targets": ["UpdateGateSetup"]
+    }
+  ]
+}

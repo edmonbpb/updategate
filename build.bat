@@ -3,12 +3,13 @@ setlocal
 call "%~dp0vs_env.bat"
 if errorlevel 1 exit /b 1
 cd /d "%~dp0"
-rem /W4 /WX is the warning gate. No /wd suppressions: the tree compiles clean
-rem without them, so a new warning must be fixed rather than silenced.
-set "WARN=/W4 /WX"
-rc /nologo /fo res.res resource.rc
+rem The source list and the /W4 /WX warning gate live in CMakeLists.txt; this
+rem script only drives that build and puts the image where the READMEs and CI
+rem expect it (the repository root).
+cmake --preset windows-x64 >nul
 if errorlevel 1 exit /b 1
-cl /nologo /O2 %WARN% /std:c++17 /utf-8 /EHsc /DUNICODE /D_UNICODE updategate.cpp res.res ^
-   /link /SUBSYSTEM:WINDOWS /ENTRY:wWinMainCRTStartup /OUT:UpdateGate.exe user32.lib advapi32.lib shell32.lib
+cmake --build --preset app
+if errorlevel 1 exit /b 1
+copy /y "build\UpdateGate.exe" "UpdateGate.exe" >nul
 if errorlevel 1 exit /b 1
 echo built UpdateGate.exe

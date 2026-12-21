@@ -8,6 +8,9 @@
 *.lib
 *.tlog
 out/
+build/
 .vs/
 app.png
 SHA256SUMS
+tests/*.png
+tests/access-*.txt

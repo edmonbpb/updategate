@@ -1,0 +1,1048 @@
+// language: C++, file: ui.cpp, target: Windows 10/11 x64, MSVC
+// The window: layout, painting, hit testing, keyboard focus, accessibility
+// annotations, the tray icon it owns and the log viewer it opens.
+#include "ui.h"
+
+#include "autostart.h"
+#include "confirm.h"
+#include "engine.h"
+#include "guard_service.h"
+#include "log.h"
+#include "log_window.h"
+#include "proc.h"
+#include "restore.h"
+#include "state.h"
+#include "tray.h"
+#include "tray_click.h"
+#include "uiaccess.h"
+#include "winupdate.h"
+
+#include <commctrl.h>
+#include <cstring>
+#include <dwmapi.h>
+#include <gdiplus.h>
+#include <string>
+#include <vector>
+#include <windows.h>
+#include <windowsx.h>
+
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "comctl32.lib")
+
+// The window no longer re-queries the SCM and rereads the whole log every two
+// seconds: it takes the last status.ini published by the guard (see
+// read_status_file) and falls back to one SCM pass only when that file is stale.
+static const DWORD k_ui_refresh_ms = 5000;
+
+// The window cannot repaint while it waits for a verdict, so it keeps the short
+// wait it always had; the command line waits the full budget and shows progress.
+static const long long k_window_wait_s = 30;
+
+// ---------------------------------------------------------------- UI (custom drawn)
+
+using namespace Gdiplus;
+
+// Posted by the tray icon's callback message and by a second instance that wants
+// the running window back.
+#define WM_SHOW_APP (WM_APP + 11)
+
+
+// ---------------------------------------------------------------- run at login
+
+static bool autostart_registered() {
+    std::wstring command;
+    return ug_autostart::read(HKEY_CURRENT_USER, ug_autostart::k_run_key, ug_autostart::k_run_value, command);
+}
+
+static bool autostart_set(bool enabled, std::wstring& why) {
+    DWORD error = 0;
+    const bool ok = enabled
+        ? ug_autostart::write(HKEY_CURRENT_USER, ug_autostart::k_run_key, ug_autostart::k_run_value,
+                              ug_autostart::command_for(g_exe_path), &error)
+        : ug_autostart::remove(HKEY_CURRENT_USER, ug_autostart::k_run_key, ug_autostart::k_run_value, &error);
+    if (!ok) {
+        wchar_t buf[64];
+        swprintf_s(buf, L"registry error %lu", error);
+        why = buf;
+    }
+    return ok;
+}
+
+
+static ULONG_PTR g_gdi_token = 0;
+static float g_scale = 1.0f;
+
+namespace ui {
+
+struct svc_state {
+    DWORD start = SERVICE_NO_CHANGE;
+    DWORD state = 0;
+    bool state_known = false;
+    bool ok = false;
+};
+
+struct model {
+    gate_mode mode = gate_mode::allowed;
+    gate_mode intent = gate_mode::allowed;
+    svc_state wu, uso, medic;
+    int tasks_disabled = 0;
+    int tasks_total = 0;
+    long long tasks_measured_at = 0;
+    bool tasks_stale = true;      // status.ini says the numbers are not a measurement
+    bool tasks_fresh = false;     // ...and the measurement is recent enough to show as current
+    bool medic_protected = false; // WaaSMedicSvc is launch-protected, so it stays disabled
+    bool guard_installed = false;
+    bool guard_running = false;
+    bool autostart = false;
+    bool has_result = false;
+    bool last_ok = true;
+    bool last_pending = false;  // the last operation is still running in the guard
+    std::vector<std::wstring> notes;
+    std::wstring clock;
+    std::wstring last_log;
+    std::wstring last_intervention;
+};
+
+static const Color k_bg(0x0B, 0x0D, 0x10);
+static const Color k_card(0x12, 0x16, 0x1C);
+static const Color k_card_alt(0x17, 0x1C, 0x24);
+static const Color k_border(0x24, 0x2A, 0x34);
+static const Color k_text(0xE7, 0xEB, 0xF1);
+static const Color k_sub(0x8C, 0x95, 0xA4);
+static const Color k_green(0x2B, 0xD5, 0x76);
+static const Color k_red(0xE5, 0x48, 0x4D);
+static const Color k_amber(0xF2, 0xA6, 0x3B);
+static const Color k_blue(0x4C, 0x8D, 0xF6);
+static const Color k_dim(0x3A, 0x41, 0x4D);
+static const Color k_dim_a(0x6C, 0x76, 0x86);
+
+static float S(float v) { return v * g_scale; }
+static RectF R(float x, float y, float w, float h) {
+    return RectF(S(x), S(y), S(w), S(h));
+}
+
+static void round_rect(GraphicsPath& path, const RectF& r, float radius) {
+    float d = radius * 2;
+    path.AddArc(r.X, r.Y, d, d, 180.0f, 90.0f);
+    path.AddArc(r.GetRight() - d, r.Y, d, d, 270.0f, 90.0f);
+    path.AddArc(r.GetRight() - d, r.GetBottom() - d, d, d, 0.0f, 90.0f);
+    path.AddArc(r.X, r.GetBottom() - d, d, d, 90.0f, 90.0f);
+    path.CloseFigure();
+}
+
+static void fill_round(Graphics& g, const RectF& r, float radius, const Color& fill, const Color& border) {
+    GraphicsPath path;
+    round_rect(path, r, radius);
+    SolidBrush brush(fill);
+    g.FillPath(&brush, &path);
+    if (border.GetA() > 0) {
+        Pen pen(border, 1.0f);
+        g.DrawPath(&pen, &path);
+    }
+}
+
+static void label(Graphics& g, const std::wstring& text, const RectF& r, float size, const Color& color,
+                   bool bold = false, bool rtl = false, StringAlignment align = StringAlignmentNear) {
+    FontFamily family(L"Segoe UI");
+    Font font(&family, size * g_scale, bold ? FontStyleBold : FontStyleRegular, UnitPixel);
+    StringFormat fmt;
+    fmt.SetAlignment(align);
+    fmt.SetLineAlignment(StringAlignmentNear);
+    if (rtl) fmt.SetFormatFlags(StringFormatFlagsDirectionRightToLeft);
+    SolidBrush brush(color);
+    g.DrawString(text.c_str(), (INT)text.size(), &font, r, &fmt, &brush);
+}
+
+static void dot(Graphics& g, float x, float y, float radius, const Color& color) {
+    SolidBrush brush(color);
+    g.FillEllipse(&brush, S(x) - S(radius), S(y) - S(radius), S(radius * 2), S(radius * 2));
+}
+
+// The window does not enumerate tasks on every repaint (one full schtasks pass took
+// 2.6 s on the machine this was measured on), so it shows the counters the guard or
+// the last operation published, together with their age (see evaluate_counters).
+
+// Everything the window shows is derived from one snapshot instead of being read
+// piecemeal: `status` carries the counters and, while fresh, the service start
+// types; `live` carries whatever the SCM had to answer. Pure, so a harness can
+// feed it fresh, stale and missing files without touching the machine.
+static void derive_model(model& m, gate_mode intent, const status_file& status,
+                         const scm_snapshot& live, bool status_fresh, long long now) {
+    m.intent = intent;
+    m.tasks_disabled = status.counters.disabled;
+    m.tasks_total = status.counters.total;
+    m.tasks_measured_at = status.counters.measured_at;
+    m.tasks_stale = status.counters.stale || status.counters.measured_at == 0;
+    const counter_view counters =
+        evaluate_counters(m.tasks_total, m.tasks_stale, m.tasks_measured_at, now);
+    m.tasks_fresh = counters.fresh;
+    // Beyond the usable window the counters no longer decide what the machine is doing.
+    const bool counters_usable = counters.usable;
+
+    svc_state* rows[3] = {&m.wu, &m.uso, &m.medic};
+    for (int i = 0; i < 3; i++) {
+        svc_state& row = *rows[i];
+        row.start = 0;
+        row.state = 0;
+        row.state_known = false;
+        row.ok = false;
+        if (live.services_known[i]) {
+            row.start = live.starts[i];
+            // The same SCM pass read the running state, so it is shown as measured.
+            row.state = live.states[i];
+            row.state_known = true;
+            row.ok = true;
+        } else if (status_fresh && status.starts_known[i]) {
+            row.start = status.starts[i];
+            row.ok = true;
+        }
+    }
+
+    bool services_known = m.wu.ok && m.uso.ok && m.medic.ok;
+    bool all_disabled = services_known && m.wu.start == SERVICE_DISABLED &&
+                        m.uso.start == SERVICE_DISABLED && m.medic.start == SERVICE_DISABLED;
+    // A launch-protected service cannot be re-enabled by anybody but Windows itself,
+    // so its disabled state does not make the gate "partial" once everything else is
+    // restored; it is reported on its own row instead.
+    m.medic_protected = m.medic.ok && m.medic.start == SERVICE_DISABLED &&
+                        (live.services_known[2] ? live.launch_level[2] != 0 : status.medic_protected);
+    const bool any_restorable_disabled = (m.wu.ok && m.wu.start == SERVICE_DISABLED) ||
+                                         (m.uso.ok && m.uso.start == SERVICE_DISABLED) ||
+                                         (m.medic.ok && m.medic.start == SERVICE_DISABLED && !m.medic_protected);
+    // Only a fresh measurement may claim the gate is closed: a stale status.ini can
+    // describe a machine whose guard stopped minutes ago, and the services alone do
+    // not say whether Windows re-enabled a task behind it.
+    bool tasks_all_disabled = counters.fresh && m.tasks_disabled == m.tasks_total;
+    if (all_disabled && tasks_all_disabled) m.mode = gate_mode::blocked;
+    else if (services_known && !any_restorable_disabled && m.intent == gate_mode::allowed) m.mode = gate_mode::allowed;
+    else m.mode = gate_mode::partial;
+    if (!m.has_result) {
+        m.notes.clear();
+        if (m.mode == gate_mode::partial) {
+            m.notes = read_mode_reasons();
+            if (m.notes.empty()) {
+                if (!services_known) m.notes.push_back(L"service state could not be read");
+                if (any_restorable_disabled && !all_disabled) m.notes.push_back(L"only some update services are disabled");
+                if (m.tasks_total == 0) m.notes.push_back(L"the task counters were never measured");
+                else if (!counters_usable) m.notes.push_back(L"the task counters are stale; run --status to measure them");
+                else if (!counters.fresh) m.notes.push_back(L"the task counters are old; run --status to measure them");
+                else if (m.tasks_disabled < m.tasks_total) m.notes.push_back(L"some tracked update tasks are still enabled");
+                if (m.medic_protected && m.intent == gate_mode::allowed)
+                    m.notes.push_back(L"WaaSMedicSvc is launch-protected and stays disabled; Windows Update works without it");
+            }
+        }
+    }
+    m.guard_installed = live.guard_installed;
+    m.guard_running = live.guard_running;
+}
+
+static void read_model(model& m) {
+    const status_file status = read_status_file();
+    const long long now = ug_now_seconds();
+    const long long age = status.modified_at > 0 ? now - status.modified_at : -1;
+    const bool status_fresh = status.present && age >= 0 && age <= k_status_fresh_s &&
+                              status.starts_known[0] && status.starts_known[1] && status.starts_known[2];
+    // One SCM pass for the guard always; for the services only when status.ini is
+    // stale, incomplete, or its writer is not running to keep it current.
+    const scm_snapshot live = query_scm_snapshot(!status_fresh);
+    derive_model(m, read_mode(), status, live, status_fresh, now);
+    m.autostart = autostart_registered();
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t buf[32];
+    swprintf_s(buf, L"%02u:%02u", st.wHour, st.wMinute);
+    m.clock = buf;
+    // Only the tail of the log is read, and only complete lines are shown, so a
+    // repaint does not touch the whole file; the intervention counters need the
+    // current log and one rotated file, because a count continues across rotation.
+    m.last_log.clear();
+    m.last_intervention.clear();
+    m.last_log = last_complete_line(read_text_tail(data_path(L"guard.log"), 4096));
+    intervention last;
+    if (last_intervention_in(read_text(data_path(L"guard.log")), last) ||
+        last_intervention_in(read_text(data_path(L"guard.log.1")), last)) {
+        m.last_intervention = last.kind + L" " + last.target + L" x" + std::to_wstring(last.count) +
+                              (last.when.empty() ? L"" : L"  " + last.when);
+    }
+}
+
+static std::wstring signature(const model& m) {
+    wchar_t buf[300];
+    const long long age_min = m.tasks_measured_at > 0 ? (ug_now_seconds() - m.tasks_measured_at) / 60 : -1;
+    unsigned intervention_hash = 0;
+    for (const wchar_t c : m.last_intervention) intervention_hash = intervention_hash * 31u + (unsigned)c;
+    swprintf_s(buf, L"%d|%u|%u|%u|%d|%d|%d|%d|%s|%d|%d|%d|%d|%lld|%d|%d|%u",
+               (int)m.mode, m.wu.start, m.uso.start, m.medic.start,
+               m.tasks_disabled, m.tasks_total, m.guard_installed ? 1 : 0, m.guard_running ? 1 : 0,
+               m.clock.c_str(), m.wu.ok ? 1 : 0, (int)m.notes.size(), m.tasks_stale ? 1 : 0,
+               m.medic_protected ? 1 : 0, age_min, m.autostart ? 1 : 0, m.last_pending ? 1 : 0,
+               intervention_hash);
+    return buf;
+}
+
+// Painted regions that accept input. The ids are shared by hit testing, the
+// focus order and the accessibility annotations, so all three address the same
+// control.
+enum {
+    id_none = 0,
+    id_block = 1,
+    id_allow = 2,
+    id_copy = 3,
+    id_log = 4,
+    id_guard = 6,
+    id_login = 7,
+};
+
+// Tab/arrow order: the two gate buttons, the guard action, the run-at-login
+// toggle, then the two inspection actions in the last-event card.
+static const int k_focus_ids[] = {id_block, id_allow, id_guard, id_login, id_copy, id_log};
+static const int k_focus_count = 6;
+
+static const float k_min_w = 600;   // logical px: two Persian button captions per row
+static const float k_min_h = 636;   // logical px: every card at its own minimum height
+
+struct geometry {
+    RectF hero, list, event, notes;
+    RectF block, allow, guard_btn, login, copy, open_log;
+};
+
+// Everything is laid out in logical (96-DPI) pixels and only converted to device
+// pixels while painting, so a resize and a DPI change move the same rectangles.
+// Widths stretch with the window; heights do too, except the fixed header, hero
+// and button rows. The notes card takes all remaining height, so the layout
+// fills the window instead of leaving a dead strip at the bottom.
+static geometry layout(float w, float h) {
+    float pad = w < 680 ? 20.0f : 28.0f;
+    float card_w = w - pad * 2;
+    float gap = 12.0f;
+    float bw = (card_w - gap) / 2;
+    geometry geo;
+    geo.hero = RectF(pad, 74, card_w, 98);
+    geo.block = RectF(pad, 184, bw, 56);
+    geo.allow = RectF(pad + bw + gap, 184, bw, 56);
+    geo.list = RectF(pad, 252, card_w, 128);
+    geo.guard_btn = RectF(pad, 392, 170, 32);
+    geo.login = RectF(pad + 182, 392, 196, 32);
+    geo.event = RectF(pad, 428, card_w, 86);
+    geo.copy = RectF(pad + card_w - 212, 445, 98, 30);
+    geo.open_log = RectF(pad + card_w - 108, 445, 98, 30);
+    float notes_h = h - 522 - 18;
+    if (notes_h < 96) notes_h = 96;
+    geo.notes = RectF(pad, 522, card_w, notes_h);
+    return geo;
+}
+
+static RectF control_rect(const geometry& geo, int id) {
+    switch (id) {
+    case id_block: return geo.block;
+    case id_allow: return geo.allow;
+    case id_guard: return geo.guard_btn;
+    case id_login: return geo.login;
+    case id_copy: return geo.copy;
+    case id_log: return geo.open_log;
+    default: return RectF(0, 0, 0, 0);
+    }
+}
+
+static int focus_index(int id) {
+    for (int i = 0; i < k_focus_count; i++)
+        if (k_focus_ids[i] == id) return i;
+    return -1;
+}
+
+// Wraps around the focus order. An id outside the order (0 at startup, or a
+// control that just disappeared) starts at the first control going forward and
+// at the last one going backward, which is what a first Tab or Shift+Tab should
+// do.
+static int focus_move(int id, int delta) {
+    int i = focus_index(id);
+    if (i < 0) return delta >= 0 ? k_focus_ids[0] : k_focus_ids[k_focus_count - 1];
+    int next = (i + delta) % k_focus_count;
+    if (next < 0) next += k_focus_count;
+    return k_focus_ids[next];
+}
+
+static int focus_first() { return k_focus_ids[0]; }
+static int focus_last() { return k_focus_ids[k_focus_count - 1]; }
+
+enum ui_event {
+    event_none = 0,
+    event_activate,
+    event_hide,
+};
+
+struct key_result {
+    int focus;
+    ui_event event;
+};
+
+// The keyboard state machine: Tab/Shift+Tab and the arrows move the focus
+// target, Enter/Space activate it, Escape hides the window back to the tray.
+// Pure, so a harness can drive it without a window or any system state.
+static key_result key_handle(int focus, UINT vk, bool shift, bool repeat) {
+    key_result r = {focus, event_none};
+    switch (vk) {
+    case VK_TAB: r.focus = focus_move(focus, shift ? -1 : 1); break;
+    case VK_LEFT:
+    case VK_UP: r.focus = focus_move(focus, -1); break;
+    case VK_RIGHT:
+    case VK_DOWN: r.focus = focus_move(focus, 1); break;
+    case VK_HOME: r.focus = focus_first(); break;
+    case VK_END: r.focus = focus_last(); break;
+    case VK_RETURN:
+    case VK_SPACE:
+        if (!repeat && focus != id_none) r.event = event_activate;
+        break;
+    case VK_ESCAPE: r.event = event_hide; break;
+    default: break;
+    }
+    return r;
+}
+
+static const wchar_t* control_name(int id, const model& m) {
+    switch (id) {
+    case id_block: return L"غیرفعال کردن آپدیت‌ها";
+    case id_allow: return L"فعال کردن آپدیت‌ها";
+    case id_guard: return m.guard_installed ? L"حذف سرویس نگهبان" : L"نصب سرویس نگهبان";
+    case id_login: return m.autostart ? L"اجرا در ورود: روشن" : L"اجرا در ورود: خاموش";
+    case id_copy: return L"کپی وضعیت";
+    case id_log: return L"بازکردن لاگ";
+    default: return L"";
+    }
+}
+
+static std::wstring start_phrase(const svc_state& s) {
+    if (!s.ok) return L"ناشناخته";
+    if (s.start == SERVICE_DISABLED) return L"غیرفعال";
+    if (s.start == SERVICE_AUTO_START) return L"خودکار";
+    if (s.start == SERVICE_DEMAND_START) return L"دستی";
+    return L"دیگر";
+}
+
+static std::wstring state_phrase(const svc_state& s) {
+    if (!s.ok) return L"ناشناخته";
+    if (s.state == SERVICE_RUNNING) return L"در حال اجرا";
+    if (s.state == SERVICE_STOPPED) return L"متوقف";
+    return L"در حال تغییر";
+}
+
+static std::wstring tasks_line(const model& m) {
+    if (m.tasks_total <= 0) return L"آمار تسک‌ها هنوز خوانده نشده است";
+    std::wstring text = std::to_wstring(m.tasks_disabled) + L" از " + std::to_wstring(m.tasks_total) +
+                        L" تسک غیرفعال";
+    if (m.tasks_fresh) {
+        long long minutes = 0;
+        if (m.tasks_measured_at > 0) {
+            minutes = (ug_now_seconds() - m.tasks_measured_at) / 60;
+            if (minutes < 0) minutes = 0;
+        }
+        text += minutes <= 0 ? L" — همین حالا سنجیده شد"
+                             : L" — سنجیده‌شده " + std::to_wstring(minutes) + L" دقیقه پیش";
+    } else {
+        text += L" — این آمار کهنه است";
+    }
+    return text;
+}
+
+// The text the "copy status" action puts on the clipboard: exactly what the
+// window shows, with the full last event and the log path, built from the model
+// it already has instead of running a fresh task sweep on the UI thread.
+static std::wstring status_text(const model& m) {
+    const wchar_t* mode_fa = m.mode == gate_mode::blocked ? L"قفل" :
+                             m.mode == gate_mode::allowed ? L"آزاد" : L"ناقص";
+    std::wstring out = L"UpdateGate — وضعیت\r\n";
+    out += L"حالت: " + std::wstring(mode_fa) + L"\r\n";
+    out += L"wuauserv: " + start_phrase(m.wu) + L" / " + state_phrase(m.wu) + L"\r\n";
+    out += L"UsoSvc: " + start_phrase(m.uso) + L" / " + state_phrase(m.uso) + L"\r\n";
+    out += L"WaaSMedicSvc: " + start_phrase(m.medic) + L" / " + state_phrase(m.medic);
+    if (m.medic_protected) out += L" (محافظت‌شده)";
+    out += L"\r\n";
+    out += L"تسک‌ها: " + tasks_line(m) + L"\r\n";
+    out += L"نگهبان: " + (m.guard_running ? std::wstring(L"نصب و در حال اجرا") :
+                          m.guard_installed ? std::wstring(L"نصب، اجرا نمی‌شود") : std::wstring(L"نصب نیست")) +
+           L"\r\n";
+    out += L"آخرین رویداد: " + (m.last_log.empty() ? std::wstring(L"ثبت نشده") : m.last_log) + L"\r\n";
+    out += L"لاگ: " + data_path(L"guard.log") + L"\r\n";
+    return out;
+}
+
+static void focus_ring(Graphics& g, const RectF& r) {
+    float inset = 3.0f * g_scale;
+    RectF ring(r.X - inset, r.Y - inset, r.Width + inset * 2, r.Height + inset * 2);
+    GraphicsPath path;
+    round_rect(path, ring, 15 * g_scale);
+    Pen pen(k_blue, 2.0f * g_scale);
+    g.DrawPath(&pen, &path);
+}
+
+static void draw(Graphics& g, float w, float h, const model& m, int hover, int focus, ug_confirm_action confirm) {
+    g.Clear(k_bg);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+
+    float pad = w < 680 ? 20.0f : 28.0f;
+    float card_w = w - pad * 2;
+    geometry geo = layout(w, h);
+    bool locked = m.mode == gate_mode::blocked;
+    bool open = m.mode == gate_mode::allowed;
+
+    label(g, L"UpdateGate", R(pad, 14, 300, 36), 25, k_text, true);
+    label(g, L"کنترل آپدیت ویندوز", R(pad, 50, card_w, 18), 12, k_sub, false, true);
+
+    RectF hero = R(geo.hero.X, geo.hero.Y, geo.hero.Width, geo.hero.Height);
+    fill_round(g, hero, 12 * g_scale, k_card, k_border);
+    const wchar_t* hero_title = locked ? L"آپدیت‌های ویندوز قفل است" :
+                                open ? L"آپدیت‌های ویندوز باز است" :
+                                (m.has_result && !m.last_ok) ? L"عملیات کامل نشد" :
+                                (m.intent == gate_mode::allowed ? L"بخشی از آپدیت‌ها غیرفعال است" : L"قفل به‌طور کامل اعمال نشد");
+    const wchar_t* hero_body = locked ? L"ویندوز نمی‌تواند به‌روزرسانی نصب کند. برای اجازه دادن، دکمه‌ی سبز را بزن." :
+                               open ? L"ویندوز می‌تواند به‌روزرسانی نصب کند. برای بستن، دکمه‌ی قرمز را بزن." :
+                               L"وضعیت ناقص است؛ بخشی از سرویس‌ها یا تسک‌های آپدیت در وضعیت مورد انتظار نیستند.";
+    Color hero_color = locked ? k_red : open ? k_green : k_amber;
+    label(g, hero_title, R(pad + 24, geo.hero.Y + 22, card_w - 48, 32), 20, hero_color, true, true);
+    label(g, hero_body, R(pad + 24, geo.hero.Y + 62, card_w - 48, 20), 12, k_sub, false, true);
+
+    auto button = [&](const RectF& lr, const std::wstring& text, const Color& fill, int id) {
+        RectF r = R(lr.X, lr.Y, lr.Width, lr.Height);
+        Color c = fill;
+        if (hover == id)
+            c = Color(min(255, fill.GetR() + 20), min(255, fill.GetG() + 20), min(255, fill.GetB() + 20));
+        fill_round(g, r, 12 * g_scale, c, Color(0, 0, 0, 0));
+        if (focus == id) focus_ring(g, r);
+        label(g, text, RectF(r.X, r.Y + S(14), r.Width, S(30)), 15, Color(255, 255, 255), true, true,
+              StringAlignmentCenter);
+    };
+    const bool confirming = confirm != ug_confirm_action::none;
+    std::wstring block_text = confirm == ug_confirm_action::block ? ug_confirm_armed_label(confirm)
+                                                                  : std::wstring(L"غیرفعال کردن آپدیت‌ها");
+    std::wstring allow_text = confirming ? std::wstring(L"لغو") : std::wstring(L"فعال کردن آپدیت‌ها");
+    button(geo.block, block_text, k_red, id_block);
+    button(geo.allow, allow_text, confirming ? k_card_alt : k_green, id_allow);
+
+    RectF list = R(geo.list.X, geo.list.Y, geo.list.Width, geo.list.Height);
+    fill_round(g, list, 12 * g_scale, k_card, k_border);
+    struct row { const wchar_t* fa; const wchar_t* en; const svc_state* st; };
+    row rows[3] = {
+        {L"سرویس به‌روزرسانی ویندوز", L"wuauserv", &m.wu},
+        {L"زمان‌بند به‌روزرسانی", L"UsoSvc", &m.uso},
+        {L"سرویس محافظ به‌روزرسانی", L"WaaSMedicSvc", &m.medic},
+    };
+    for (int i = 0; i < 3; i++) {
+        float y = geo.list.Y + 12.0f + (float)i * 30.0f;
+        bool enabled = rows[i].st->ok && rows[i].st->start != SERVICE_DISABLED;
+        // A launch-protected service that Windows refuses to re-enable is shown as a
+        // limitation, not as a red "off" that contradicts an open gate.
+        const bool exempt = !enabled && rows[i].st->ok && rows[i].st == &m.medic && m.medic_protected;
+        dot(g, pad + 24, y + 8, 5,
+            !rows[i].st->ok ? k_dim : enabled ? k_green : exempt ? k_amber : k_red);
+        label(g, rows[i].fa, R(pad + 40, y, 260, 20), 13, k_text, false, true, StringAlignmentFar);
+        const wchar_t* row_text = enabled ? L"فعال" : exempt ? L"غیرفعال (محافظت‌شده)" : L"غیرفعال";
+        label(g, row_text, R(pad + card_w - 190, y, 160, 20), 12, enabled ? k_green : exempt ? k_amber : k_red,
+              false, true, StringAlignmentFar);
+    }
+    label(g, tasks_line(m), R(pad + 24, geo.list.Y + 102, card_w - 48, 18), 11, m.tasks_fresh ? k_sub : k_amber,
+          false, true);
+
+    RectF guard_btn = R(geo.guard_btn.X, geo.guard_btn.Y, geo.guard_btn.Width, geo.guard_btn.Height);
+    fill_round(g, guard_btn, 8 * g_scale, hover == id_guard ? k_card_alt : k_bg, k_border);
+    if (focus == id_guard) focus_ring(g, guard_btn);
+    label(g, m.guard_installed ? L"حذف سرویس نگهبان" : L"نصب سرویس نگهبان",
+          RectF(guard_btn.X, guard_btn.Y + S(6), guard_btn.Width, S(18)), 11, k_sub, false, true,
+          StringAlignmentCenter);
+    float guard_x = geo.guard_btn.X + geo.guard_btn.Width + 16;
+    dot(g, guard_x, geo.guard_btn.Y + 16, 5, m.guard_running ? k_green : k_dim);
+    label(g, m.guard_running ? L"نگهبان فعال است و قفل را نگه می‌دارد"
+                             : (m.guard_installed ? L"نگهبان نصب است ولی اجرا نمی‌شود" : L"نگهبان نصب نیست"),
+          R(guard_x + 16, geo.guard_btn.Y + 8, card_w - (guard_x - pad) - 32, 18), 11, k_sub, false, true);
+
+    RectF login_btn = R(geo.login.X, geo.login.Y, geo.login.Width, geo.login.Height);
+    fill_round(g, login_btn, 8 * g_scale, hover == id_login ? k_card_alt : k_bg, k_border);
+    if (focus == id_login) focus_ring(g, login_btn);
+    dot(g, geo.login.X + 16, geo.login.Y + 16, 5, m.autostart ? k_green : k_dim);
+    label(g, m.autostart ? L"اجرا در ورود: روشن" : L"اجرا در ورود: خاموش",
+          RectF(login_btn.X + S(26), login_btn.Y + S(6), login_btn.Width - S(36), S(18)), 11, k_sub, false, true,
+          StringAlignmentCenter);
+
+    RectF event = R(geo.event.X, geo.event.Y, geo.event.Width, geo.event.Height);
+    fill_round(g, event, 10 * g_scale, k_card, k_border);
+    float event_text_w = geo.event.Width - 238;
+    label(g, L"آخرین رویداد", R(geo.event.X + 14, geo.event.Y + 8, event_text_w, 16), 10, k_dim_a, false, true,
+          StringAlignmentFar);
+    std::wstring detail = m.last_log.empty() ? std::wstring(L"رویدادی در لاگ ثبت نشده است") : m.last_log;
+    if (detail.size() > 360) detail = detail.substr(0, 357) + L"...";
+    label(g, detail, R(geo.event.X + 14, geo.event.Y + 24, event_text_w, 34), 10.5f, k_sub, false, false);
+    // The last corrective change gets its own row: a re-disable here means something
+    // put an update service or task back while the gate was blocking.
+    std::wstring intervention_text = m.last_intervention.empty() ? std::wstring(L"مداخله‌ای ثبت نشده است")
+                                                                 : L"آخرین مداخله: " + m.last_intervention;
+    label(g, intervention_text, R(geo.event.X + 14, geo.event.Y + 64, geo.event.Width - 28, 16), 10, k_dim_a,
+          false, true);
+
+    auto ghost = [&](const RectF& lr, const wchar_t* text, int id) {
+        RectF r = R(lr.X, lr.Y, lr.Width, lr.Height);
+        fill_round(g, r, 9 * g_scale, hover == id ? k_card_alt : k_card, k_border);
+        if (focus == id) focus_ring(g, r);
+        label(g, text, RectF(r.X, r.Y + S(8), r.Width, S(18)), 11, k_sub, false, true, StringAlignmentCenter);
+    };
+    ghost(geo.copy, L"کپی وضعیت", id_copy);
+    ghost(geo.open_log, L"بازکردن لاگ", id_log);
+
+    RectF notes_card = R(geo.notes.X, geo.notes.Y, geo.notes.Width, geo.notes.Height);
+    fill_round(g, notes_card, 10 * g_scale, k_card, k_border);
+    if (confirming) {
+        // A confirmation, not a dialog: the consequences and the way back take over
+        // the notes card, the armed button says what its second click does, and the
+        // green button becomes the cancel.
+        label(g, ug_confirm_title(confirm), R(geo.notes.X + 16, geo.notes.Y + 8, geo.notes.Width - 32, 18), 11,
+              k_amber, true, true, StringAlignmentFar);
+        label(g, ug_confirm_body(confirm) + L"\n" + ug_confirm_undo(confirm),
+              R(geo.notes.X + 16, geo.notes.Y + 28, geo.notes.Width - 32, geo.notes.Height - 36), 10.5f, k_text, false,
+              true, StringAlignmentFar);
+    } else {
+        bool failed = m.has_result && !m.last_ok;
+        // A transition the guard is still working on is not a failure: the card says
+        // it is pending instead of painting it red.
+        bool pending = m.has_result && m.last_pending && !m.last_ok;
+        const wchar_t* notes_title = pending ? L"نتیجه‌ی آخرین عملیات: در انتظار داوری" :
+                                     failed ? L"نتیجه‌ی آخرین عملیات: ناقص" :
+                                     m.has_result ? L"نتیجه‌ی آخرین عملیات: موفق" :
+                                     m.mode == gate_mode::partial ? L"دلیل وضعیت ناقص" : L"گزارش وضعیت";
+        Color title_color = pending   ? k_amber
+                            : failed  ? k_red
+                            : (!m.has_result && m.mode == gate_mode::partial) ? k_amber
+                                                                             : k_sub;
+        label(g, notes_title, R(geo.notes.X + 16, geo.notes.Y + 8, geo.notes.Width - 32, 18), 11, title_color, true,
+              true, StringAlignmentFar);
+        int capacity = (int)((geo.notes.Height - 28) / 17);
+        if (capacity < 0) capacity = 0;
+        int shown = (int)m.notes.size();
+        if (shown > capacity) shown = capacity;
+        for (int i = 0; i < shown; i++) {
+            std::wstring line = m.notes[i];
+            if (line.size() > 108) line = line.substr(0, 105) + L"...";
+            label(g, line, R(geo.notes.X + 16, geo.notes.Y + 28.0f + (float)i * 17.0f, geo.notes.Width - 32, 16),
+                  10.5f, k_dim_a, false, false);
+        }
+        if (shown == 0) {
+            label(g, L"خطا یا هشداری ثبت نشده است.", R(geo.notes.X + 16, geo.notes.Y + 28, geo.notes.Width - 32, 16),
+                  10.5f, k_dim_a, false, true, StringAlignmentFar);
+        }
+    }
+}
+static int hit_test(const geometry& geo, float x, float y) {
+    for (int i = 0; i < k_focus_count; i++) {
+        RectF r = control_rect(geo, k_focus_ids[i]);
+        if (x >= r.X && x <= r.GetRight() && y >= r.Y && y <= r.GetBottom()) return k_focus_ids[i];
+    }
+    return id_none;
+}
+
+} // namespace ui
+
+
+static ui::model g_model;
+static int g_hover = 0;
+static int g_focus = 0;         // id of the keyboard focus target, 0 when none
+static bool g_has_focus = false;
+static std::wstring g_sig;
+// Destructive clicks are armed here first; see confirm.h for the transitions.
+static ug_confirmer g_confirmer;
+static HWND g_tip = nullptr;
+static std::wstring g_tip_text;
+
+static void record_result(const op_result& r) {
+    g_model.has_result = true;
+    g_model.last_ok = r.ok;
+    g_model.last_pending = r.pending;
+    g_model.notes.clear();
+    if (!r.summary.empty()) g_model.notes.push_back(r.summary);
+    // A documented exception (a launch-protected service that stays disabled) is
+    // part of the result even when the operation succeeded, so the card must show it.
+    for (const auto& exception : r.exceptions) {
+        if (g_model.notes.size() >= 4) break;
+        g_model.notes.push_back(exception);
+    }
+    if (!r.ok) {
+        for (const auto& failure : r.failures) {
+            if (g_model.notes.size() >= 4) break;
+            g_model.notes.push_back(failure);
+        }
+    }
+}
+
+// Screen readers get a name and a role per painted region. Nothing else uses the
+// annotations; the window stays a single owner-drawn client area.
+static void annotate_controls(HWND hwnd) {
+    ug_acc_region regions[6] = {
+        {ui::id_block, ui::control_name(ui::id_block, g_model), ROLE_SYSTEM_PUSHBUTTON},
+        {ui::id_allow, ui::control_name(ui::id_allow, g_model), ROLE_SYSTEM_PUSHBUTTON},
+        {ui::id_guard, ui::control_name(ui::id_guard, g_model), ROLE_SYSTEM_PUSHBUTTON},
+        {ui::id_login, ui::control_name(ui::id_login, g_model), ROLE_SYSTEM_PUSHBUTTON},
+        {ui::id_copy, ui::control_name(ui::id_copy, g_model), ROLE_SYSTEM_PUSHBUTTON},
+        {ui::id_log, ui::control_name(ui::id_log, g_model), ROLE_SYSTEM_PUSHBUTTON},
+    };
+    ug_acc_annotate(hwnd, regions, 6);
+}
+
+// The last-event card is one line plus a wrapped detail row, which still cannot
+// show an arbitrarily long line; the tooltip carries it untruncated.
+static std::wstring event_tooltip() {
+    if (g_model.last_log.empty()) return L"رویدادی در لاگ ثبت نشده است.";
+    return L"آخرین رویداد: " + g_model.last_log + L"  —  لاگ: " + data_path(L"guard.log");
+}
+
+static void tip_sync(HWND hwnd, bool add) {
+    if (!g_tip) return;
+    RECT client = {};
+    GetClientRect(hwnd, &client);
+    ui::geometry geo = ui::layout((float)client.right / g_scale, (float)client.bottom / g_scale);
+    TOOLINFOW ti = {};
+    ti.cbSize = sizeof(ti);
+    ti.uFlags = TTF_SUBCLASS;
+    ti.hwnd = hwnd;
+    ti.uId = 1;
+    ti.rect.left = (LONG)(geo.event.X * g_scale);
+    ti.rect.top = (LONG)(geo.event.Y * g_scale);
+    ti.rect.right = (LONG)(geo.event.GetRight() * g_scale);
+    ti.rect.bottom = (LONG)(geo.event.GetBottom() * g_scale);
+    g_tip_text = event_tooltip();
+    ti.lpszText = const_cast<wchar_t*>(g_tip_text.c_str());
+    if (add) SendMessageW(g_tip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+    else SendMessageW(g_tip, TTM_NEWTOOLRECTW, 0, (LPARAM)&ti);
+    SendMessageW(g_tip, TTM_UPDATETIPTEXTW, 0, (LPARAM)&ti);
+}
+
+static void tip_create(HWND hwnd) {
+    if (g_tip) return;
+    INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_WIN95_CLASSES};
+    InitCommonControlsEx(&icc);
+    g_tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
+                             0, 0, 0, 0, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!g_tip) return;
+    SetWindowPos(g_tip, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SendMessageW(g_tip, TTM_SETMAXTIPWIDTH, 0, (LPARAM)(int)(520 * g_scale));
+    tip_sync(hwnd, true);
+}
+
+static void copy_status(HWND hwnd) {
+    std::wstring text = ui::status_text(g_model);
+    if (!OpenClipboard(hwnd)) return;
+    EmptyClipboard();
+    size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (mem) {
+        void* dst = GlobalLock(mem);
+        if (dst) {
+            memcpy(dst, text.c_str(), bytes);
+            GlobalUnlock(mem);
+            if (!SetClipboardData(CF_UNICODETEXT, mem)) GlobalFree(mem);
+        } else {
+            GlobalFree(mem);
+        }
+    }
+    CloseClipboard();
+}
+
+
+static void open_log(HWND hwnd) {
+    log_window_show(hwnd);
+}
+
+
+// One activation path for the mouse, Tab+Enter and Space.
+static void activate(HWND hwnd, int id) {
+    if (id == ui::id_copy) {
+        copy_status(hwnd);
+        return;
+    }
+    if (id == ui::id_log) {
+        open_log(hwnd);
+        return;
+    }
+    // The red button and the guard's remove button change the whole machine, so
+    // they are armed first: one click shows the consequences and the way back, the
+    // second runs it. The green button is the cancel while anything is armed, and
+    // any other click only cancels. The CLI keeps its single-step behaviour, and the
+    // keyboard goes through this same function.
+    const ug_confirm_action action = id == ui::id_block ? ug_confirm_action::block
+                                      : (id == ui::id_guard && g_model.guard_installed)
+                                            ? ug_confirm_action::guard_remove
+                                            : ug_confirm_action::none;
+    const ug_confirm_event event = g_confirmer.click(action, static_cast<long long>(GetTickCount64()));
+    if (event == ug_confirm_event::armed || event == ug_confirm_event::disarmed) {
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
+    if (id == ui::id_block || id == ui::id_allow) {
+        // Shift+click on the red button is the window's --block --force: the refusal
+        // note tells the operator about it when Windows is servicing.
+        const bool force = id == ui::id_block && (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        op_result r;
+        // The window cannot repaint while it waits, so it keeps its short wait and
+        // reports a still-running transition as pending; the guard carries on.
+        gate_op(id == ui::id_allow, force, r, k_window_wait_s);
+        record_result(r);
+    } else if (id == ui::id_guard) {
+        record_result(g_model.guard_installed ? guard_remove() : guard_install());
+    } else if (id == ui::id_login) {
+        op_result r;
+        std::wstring why;
+        const bool want = !g_model.autostart;
+        if (autostart_set(want, why)) {
+            r.summary = want ? L"run at login: on" : L"run at login: off";
+            r.note(r.summary);
+            log_line(want ? L"run at login enabled" : L"run at login disabled");
+        } else {
+            std::wstring message = L"run at login: " + why;
+            r.fail(message);
+            r.summary = L"run at login: not changed";
+        }
+        record_result(r);
+    } else {
+        return;
+    }
+    ui::read_model(g_model);
+    g_sig = ui::signature(g_model);
+    annotate_controls(hwnd);
+    tip_sync(hwnd, false);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+
+static void hide_to_tray(HWND hwnd) {
+    tray_add(hwnd);
+    // The viewer is owned by this window; leaving it on screen for an app that is
+    // now hidden in the tray would be the only visible thing left of it.
+    log_window_close();
+    ShowWindow(hwnd, SW_HIDE);
+    KillTimer(hwnd, 1);
+}
+
+static void restore_from_tray(HWND hwnd) {
+    tray_remove();
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
+    SetFocus(hwnd);
+    ui::read_model(g_model);
+    g_sig = ui::signature(g_model);
+    annotate_controls(hwnd);
+    tip_sync(hwnd, false);
+    SetTimer(hwnd, 1, k_ui_refresh_ms, nullptr);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+static int hit_test_at(HWND hwnd, LPARAM lp) {
+    RECT client = {};
+    GetClientRect(hwnd, &client);
+    float x = (float)GET_X_LPARAM(lp) / g_scale;
+    float y = (float)GET_Y_LPARAM(lp) / g_scale;
+    return ui::hit_test(ui::layout((float)client.right / g_scale, (float)client.bottom / g_scale), x, y);
+}
+
+static LRESULT WINAPI ui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE:
+        SetTimer(hwnd, 1, k_ui_refresh_ms, nullptr);
+        ui::read_model(g_model);
+        g_sig = ui::signature(g_model);
+        annotate_controls(hwnd);
+        tip_create(hwnd);
+        return 0;
+    case WM_TIMER: {
+        if (wp == 2) {
+            const tray_retry state = tray_retry_tick();
+            if (state == tray_retry::exhausted) log_line(L"tray icon could not be added");
+            if (state != tray_retry::waiting) KillTimer(hwnd, 2);
+            return 0;
+        }
+        // The confirmation expires on its own even if the state never changes.
+        const bool expired = g_confirmer.expired(static_cast<long long>(GetTickCount64()));
+        ui::read_model(g_model);
+        std::wstring sig = ui::signature(g_model);
+        if (sig != g_sig || expired) {
+            g_sig = sig;
+            annotate_controls(hwnd);
+            tip_sync(hwnd, false);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT client = {};
+        GetClientRect(hwnd, &client);
+        Graphics g(dc);
+        ui::draw(g, (float)client.right / g_scale, (float)client.bottom / g_scale, g_model, g_hover,
+                 g_has_focus ? g_focus : 0, g_confirmer.armed);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_SIZE:
+        tip_sync(hwnd, false);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    // The window handles its own Tab/arrow/Enter navigation, so the dialog
+    // manager (if this window is ever placed in one) must not consume them.
+    case WM_GETDLGCODE:
+        return DLGC_WANTALLKEYS | DLGC_WANTARROWS | DLGC_WANTTAB;
+    case WM_SETFOCUS:
+        if (g_focus == ui::id_none) g_focus = ui::focus_first();
+        g_has_focus = true;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_KILLFOCUS:
+        g_has_focus = false;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_KEYDOWN: {
+        ui::key_result key = ui::key_handle(g_focus, (UINT)wp, (GetKeyState(VK_SHIFT) & 0x8000) != 0,
+                                           (lp & 0x40000000) != 0);
+        if (key.event == ui::event_activate) activate(hwnd, g_focus);
+        else if (key.event == ui::event_hide) hide_to_tray(hwnd);
+        if (key.focus != g_focus) {
+            g_focus = key.focus;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        int id = hit_test_at(hwnd, lp);
+        if (id != g_hover) {
+            g_hover = id;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        int id = hit_test_at(hwnd, lp);
+        if (id == ui::id_none) return 0;
+        g_focus = id;
+        activate(hwnd, id);
+        return 0;
+    }
+    case WM_TRAY_MSG:
+        ug_tray_dispatch(lp, [hwnd] { restore_from_tray(hwnd); },
+                         [hwnd] {
+                             tray_menu(hwnd, [hwnd] { restore_from_tray(hwnd); },
+                                       [hwnd] { DestroyWindow(hwnd); });
+                         });
+        return 0;
+    case WM_SHOW_APP:
+        restore_from_tray(hwnd);
+        return 0;
+    case WM_DPICHANGED: {
+        g_scale = (float)LOWORD(wp) / 96.0f;
+        const RECT* suggested = reinterpret_cast<const RECT*>(lp);
+        SetWindowPos(hwnd, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
+                     suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        SendMessageW(g_tip, TTM_SETMAXTIPWIDTH, 0, (LPARAM)(int)(520 * g_scale));
+        tip_sync(hwnd, false);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+    case WM_CLOSE:
+        hide_to_tray(hwnd);
+        return 0;
+    case WM_DESTROY:
+        if (g_tip) {
+            DestroyWindow(g_tip);
+            g_tip = nullptr;
+        }
+        ug_acc_shutdown();
+        tray_remove();
+        PostQuitMessage(0);
+        return 0;
+    case WM_GETMINMAXINFO: {
+        auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+        // The window may now resize; only the minimum is imposed, and it is the
+        // size at which layout() still keeps every card inside the client area.
+        mmi->ptMinTrackSize.x = (LONG)(ui::k_min_w * g_scale);
+        mmi->ptMinTrackSize.y = (LONG)(ui::k_min_h * g_scale);
+        return 0;
+    }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+int run_gui(bool start_in_tray) {
+    CreateMutexW(nullptr, FALSE, L"Local\\UpdateGateUI");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND existing = FindWindowW(L"UpdateGateWindow", nullptr);
+        if (existing) PostMessageW(existing, WM_SHOW_APP, 0, 0);
+        return 0;
+    }
+    GdiplusStartupInput gdi_input;
+    if (GdiplusStartup(&g_gdi_token, &gdi_input, nullptr) != Status::Ok) return 1;
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = ui_proc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = nullptr;
+    wc.hIcon = LoadIconW(wc.hInstance, MAKEINTRESOURCEW(100));
+    wc.hIconSm = wc.hIcon;
+    wc.lpszClassName = L"UpdateGateWindow";
+    RegisterClassExW(&wc);
+
+    // Compute the whole frame for the system DPI before the window exists. The old
+    // code sized it with the DPI-unaware AdjustWindowRectEx and then resized it with
+    // GetDpiForWindow + SetWindowPos after creation, which showed as a first-paint
+    // jump on non-100% displays.
+    const DWORD style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME | WS_POPUP;
+    const UINT dpi = GetDpiForSystem();
+    g_scale = dpi / 96.0f;
+    RECT rc = {0, 0, (LONG)(720 * g_scale), (LONG)(660 * g_scale)};
+    AdjustWindowRectExForDpi(&rc, style, FALSE, 0, dpi);
+    HWND hwnd = CreateWindowExW(0, L"UpdateGateWindow", L"UpdateGate", style,
+                                CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
+                                nullptr, nullptr, wc.hInstance, nullptr);
+    if (!hwnd) return 1;
+
+    // CW_USEDEFAULT places the window on the primary monitor, which is the monitor
+    // GetDpiForSystem describes; a different window DPI is therefore a real
+    // difference (a policy or a monitor change), fixed before the first paint.
+    const UINT window_dpi = GetDpiForWindow(hwnd);
+    if (window_dpi != 0 && window_dpi != dpi) {
+        g_scale = window_dpi / 96.0f;
+        RECT fixed = {0, 0, (LONG)(720 * g_scale), (LONG)(660 * g_scale)};
+        AdjustWindowRectExForDpi(&fixed, style, FALSE, 0, window_dpi);
+        SetWindowPos(hwnd, nullptr, 0, 0, fixed.right - fixed.left, fixed.bottom - fixed.top,
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    BOOL dark = TRUE;
+    DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
+    DWORD corners = 2;
+    DwmSetWindowAttribute(hwnd, 33, &corners, sizeof(corners));
+
+    if (start_in_tray) {
+        tray_add(hwnd);
+        ShowWindow(hwnd, SW_HIDE);
+        KillTimer(hwnd, 1);
+    } else {
+        ShowWindow(hwnd, SW_SHOWDEFAULT);
+        UpdateWindow(hwnd);
+        SetFocus(hwnd);
+    }
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    ug_acc_shutdown();
+    CoUninitialize();
+    GdiplusShutdown(g_gdi_token);
+    return 0;
+}

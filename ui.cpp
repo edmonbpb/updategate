@@ -861,7 +861,7 @@ static void paint_now(HWND hwnd) {
 static op_result run_privileged(ug_elevation::action act, bool force, HWND hwnd) {
     op_result r;
     if (!ug_elevation::requires_elevation(act)) return r;
-    if (ug_elevation::process_is_elevated()) {
+    if (ug_elevation::current_probe()()) {
         if (act == ug_elevation::action::block || act == ug_elevation::action::allow)
             gate_op(act == ug_elevation::action::allow, force, r, k_window_wait_s);
         else

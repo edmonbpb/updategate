@@ -47,6 +47,10 @@ static std::wstring make_temp_dir() {
 
 // ---------------------------------------------------------------- the fake child
 
+// The harness decides the elevation answer: a CI runner's own process is already
+// elevated, and the launch path has to be drivable there too.
+static bool never_elevated() { return false; }
+
 static ug_elevation::launch_request g_request;
 static int g_launch_calls = 0;
 static ug_elevation::launch_result g_answer;
@@ -132,8 +136,13 @@ static void test_decision() {
               wcscmp(ug_elevation::switch_for(ug_elevation::action::none), L"--tray") != 0,
           "reading the status and the tray start are not privileged");
 
-    // This harness runs unelevated, which is the case the window is in.
-    check(!ug_elevation::process_is_elevated(), "the harness itself runs unelevated");
+    // The window asks the probe, not the token, so the launch path is drivable on a
+    // runner whose own process is already elevated.
+    check(ug_elevation::current_probe() == &never_elevated, "the harness decides the elevation answer");
+    ug_elevation::set_probe(nullptr);
+    check(ug_elevation::current_probe() == &ug_elevation::process_is_elevated,
+          "and the product's own probe is what a cleared override restores");
+    ug_elevation::set_probe(&never_elevated);
 }
 
 // ---------------------------------------------------------------- the report file
@@ -451,6 +460,7 @@ int main() {
     // so a case that forgot to inject the launcher could never start anything.
     g_exe_path = L"C:\\nonexistent\\ug-elevation-harness.exe";
     ug_elevation::set_launcher(&fake_launcher);
+    ug_elevation::set_probe(&never_elevated);
 
     test_decision();
     test_report_file();
@@ -464,6 +474,7 @@ int main() {
     test_cli_parsing();
 
     ug_elevation::set_launcher(nullptr);
+    ug_elevation::set_probe(nullptr);
     std::printf("checks: %d, failures: %d\n", g_checks, g_failures);
 
     DeleteFileW(data_path(L"last_op.txt").c_str());

@@ -36,10 +36,10 @@ appears when one of them is triggered.
 
 - `elevation.{h,cpp}`: which operations need a token, the `runas` launch with an injectable
   launcher, the result file, and the pending state machine.
-- `tests/test_elevation.cpp` (108 checks): the decision table, the launch through an injected
+- `tests/test_elevation.cpp` (109 checks): the decision table, the launch through an injected
   launcher (cancel, refused, failed, timeout, exit codes 0/1/3/6), the result-file round trip
   and its stale-nonce rejection, the pending state machine, the re-entrant click, and an
-  off-screen render proving the pending card paints. All 19 harnesses: 1,974 checks, 0
+  off-screen render proving the pending card paints. All 19 harnesses: 1,975 checks, 0
   failures.
 
 ### Known limitations

@@ -57,6 +57,12 @@ bool process_is_elevated() {
     return elevated;
 }
 
+static probe g_probe = &process_is_elevated;
+
+probe& current_probe() { return g_probe; }
+
+void set_probe(probe fn) { g_probe = fn ? fn : &process_is_elevated; }
+
 std::wstring new_nonce() {
     LARGE_INTEGER counter = {};
     QueryPerformanceCounter(&counter);

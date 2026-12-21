@@ -29,6 +29,13 @@ const wchar_t* switch_for(action a);
 // administrator's unelevated process both answer false.
 bool process_is_elevated();
 
+// The answer the window acts on. It is process_is_elevated() in the product; a
+// harness swaps it, because a CI runner's own process is already elevated and the
+// launch path has to be drivable there too.
+using probe = bool (*)();
+probe& current_probe();
+void set_probe(probe fn);  // nullptr restores process_is_elevated
+
 // The child's answer, as the parent can see it.
 enum class launch_status {
     started,    // the child ran to completion; exit_code is its own code

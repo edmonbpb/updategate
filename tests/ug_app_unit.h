@@ -9,6 +9,7 @@
 #pragma once
 
 #include "../proc.cpp"
+#include "../elevation.cpp"
 #include "../winupdate.cpp"
 #include "../state.cpp"
 #include "../log.cpp"

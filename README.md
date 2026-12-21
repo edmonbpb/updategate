@@ -4,9 +4,11 @@ A small native Windows app that turns Windows Update on and off with a single cl
 decision enforced in the background with a resident service.
 
 No telemetry and no third-party runtime: one C++ `.exe` (441 KiB as built here) plus a single-file
-installer (757 KiB) that carries the app, the icon and the uninstaller inside it. The app requests
-administrator rights on every launch and keeps a small elevated tray process while it is open; the
-resident guard service exists only if you install it.
+installer (757 KiB) that carries the app, the icon and the uninstaller inside it. The window runs
+with the rights of the person who started it: no UAC prompt at launch, no elevated tray process.
+Only the four operations that change the machine — block, allow, and installing or removing the
+guard service — ask for an administrator token, and they ask when you trigger them. The resident
+guard service exists only if you install it.
 
 ![UpdateGate window](docs/ui.png)
 
@@ -56,15 +58,18 @@ resident guard service exists only if you install it.
   toggled in the window and set from the installer) writes one per-user
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value and starts the window hidden in the
   notification area at sign-in. It is not a service and does not touch `HKLM`; the installer and the
-  uninstaller add and remove the same value. Because the 1.x window runs elevated, Windows shows its
-  UAC prompt at sign-in.
+  uninstaller add and remove the same value. The window runs unelevated, so signing in starts it
+  without a UAC prompt.
 
 ## Requirements
 
 * Windows 10 or Windows 11, x64.
-* Administrator rights — the app manifest requests elevation, so Windows shows a UAC prompt on every
-  launch. This is required to change service and task state. `--status` also runs unelevated, but
-  then it cannot see the protected Update Orchestrator tasks and undercounts them.
+* Administrator rights for the operations that change the machine. The window itself runs
+  unelevated (`app.manifest` asks for `asInvoker`); block, allow and the guard service's install and
+  remove are launched from it with the `runas` verb on the same `.exe`, so Windows shows one UAC
+  prompt per operation and none at launch. The installer still requires an administrator token
+  before it starts. `--status` runs unelevated, but then it cannot see the protected Update
+  Orchestrator tasks and undercounts them.
 * To build: MSVC (Visual Studio 2022 or the Build Tools) with the standard `vcvars64.bat`.
 
 ## Install
@@ -111,6 +116,15 @@ the guard is installed and running. The button on its right toggles *Run at logi
 elevation is involved in changing it). The card under the buttons shows the notes of the last operation
 and, while the mode is *partial*, the reasons the gate is incomplete; the CLI prints the same notes
 and exits non-zero when an operation did not verify.
+
+**One UAC prompt per operation, none at launch.** The window runs with the rights of the person who
+started it. Block, allow, and installing or removing the guard service are launched from it with the
+`runas` verb on the same `.exe`, so Windows asks for an administrator token at that moment. While the
+prompt is up the card says it is waiting for approval; once it is answered the card says the operation
+is running and the window keeps painting and answering the tray. Dismissing the prompt changes nothing:
+the card says the operation was cancelled, the gate stays exactly as it was, and the mode shown is the
+one that was measured. A failed operation shows the CLI's own notes and its exit code, and the mode
+above it is always the measured one — the window never reports a transition it did not see the end of.
 
 **Destructive actions ask twice.** The red button, removing the guard service and uninstalling from
 the wizard are all armed by the first click: the card states what the action does to the whole
@@ -376,6 +390,7 @@ The guard runs the same executable with `--svc`, registered as:
 | File | Purpose |
 | --- | --- |
 | `proc.{h,cpp}` | Process plumbing: this image's own path, the guard's stop flag, child-process capture. |
+| `elevation.{h,cpp}` | Which operations need an administrator token, the `runas` launch of this image, the notes and exit code the child reports back, and the pending state the window paints. |
 | `winupdate.{h,cpp}` | Services through the SCM, tracked tasks through `schtasks`, the legacy policy values, update-activity probes. |
 | `state.{h,cpp}` | The administrator-only data folder, the atomic text replace, `state.ini`, `snapshot.ini`, the blocked-task ledger, `status.ini`. |
 | `log.{h,cpp}` | `guard.log`, the intervention trail and console output. |

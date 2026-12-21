@@ -131,4 +131,10 @@ if errorlevel 1 exit /b 1
 test_viewer.exe
 if errorlevel 1 exit /b 1
 
+echo === test_elevation (which operations elevate, the launch, the pending state)
+cl %BASE% /DUPDATEGATE_HARNESS test_elevation.cpp /link /SUBSYSTEM:CONSOLE /OUT:test_elevation.exe %LIBS%
+if errorlevel 1 exit /b 1
+test_elevation.exe
+if errorlevel 1 exit /b 1
+
 echo harnesses passed

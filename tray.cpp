@@ -2,6 +2,8 @@
 // The notification-area icon and its menu.
 #include "tray.h"
 
+#include "tray_balloon.h"
+
 #include <windows.h>
 
 #include <string>
@@ -10,8 +12,16 @@
 
 
 static NOTIFYICONDATAW g_nid;
+static ug_balloon_state g_balloon;
 static bool g_tray_added = false;
 static int g_tray_attempts = 0;
+
+// The one place this module talks to the shell. The balloon sequence takes it as a
+// callback, so a harness drives the same sequence with a recorder instead of the
+// notification area.
+static bool tray_send(DWORD message, NOTIFYICONDATAW& nid) {
+    return Shell_NotifyIconW(message, &nid) != FALSE;
+}
 
 void tray_init(HWND hwnd) {
     ZeroMemory(&g_nid, sizeof(g_nid));
@@ -24,16 +34,18 @@ void tray_init(HWND hwnd) {
     g_nid.uCallbackMessage = WM_TRAY_MSG;
     g_nid.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101));
     lstrcpynW(g_nid.szTip, L"UpdateGate - کنترل آپدیت ویندوز", 128);
+    // A new icon record carries no balloon text.
+    g_balloon = ug_balloon_state{};
 }
 
 bool tray_try_add() {
-    g_tray_added = Shell_NotifyIconW(NIM_ADD, &g_nid) != FALSE;
+    g_tray_added = tray_send(NIM_ADD, g_nid);
     if (g_tray_added) {
         // Version 4 makes the shell report a click as NIN_SELECT / NIN_KEYSELECT and a
         // right click as WM_CONTEXTMENU. An older shell ignores this and keeps sending
         // the legacy mouse messages; ug_tray_action_for() accepts both forms.
         g_nid.uVersion = NOTIFYICON_VERSION_4;
-        Shell_NotifyIconW(NIM_SETVERSION, &g_nid);
+        tray_send(NIM_SETVERSION, g_nid);
     }
     return g_tray_added;
 }
@@ -56,31 +68,23 @@ tray_retry tray_retry_tick() {
 
 void tray_remove() {
     if (!g_tray_added) return;
-    Shell_NotifyIconW(NIM_DELETE, &g_nid);
+    ug_balloon_shutdown(g_balloon, g_nid, tray_send);
     g_tray_added = false;
 }
 
 bool tray_added() { return g_tray_added; }
 
-// One balloon through the icon. The shell keeps the text in the icon's record, so
-// it is cleared right after: a later NIM_MODIFY must not re-show an old alert.
-bool tray_notify(const wchar_t* title, const wchar_t* text) {
+// One balloon through the icon, for one episode. The shell keeps the text in the
+// icon's record until something replaces it, and nothing is cleared here: a clear
+// right after the show closes the balloon before it renders (the 1.2.4 defect).
+bool tray_notify(long long episode, const wchar_t* title, const wchar_t* text) {
     if (!g_tray_added) return false;
-    NOTIFYICONDATAW nid = g_nid;
-    nid.uFlags = NIF_INFO;
-    nid.dwInfoFlags = NIIF_WARNING;
-    lstrcpynW(nid.szInfoTitle, title, ARRAYSIZE(nid.szInfoTitle));
-    lstrcpynW(nid.szInfo, text, ARRAYSIZE(nid.szInfo));
-    const bool ok = Shell_NotifyIconW(NIM_MODIFY, &nid) != FALSE;
-    NOTIFYICONDATAW clear = g_nid;
-    clear.uFlags = NIF_INFO;
-    clear.szInfo[0] = L'\0';
-    clear.szInfoTitle[0] = L'\0';
-    Shell_NotifyIconW(NIM_MODIFY, &clear);
-    return ok;
+    return ug_balloon_announce(g_balloon, g_nid, episode, title, text, tray_send);
 }
 
 void tray_menu(HWND hwnd, const std::function<void()>& show_app, const std::function<void()>& exit_app) {
+    // Opening the menu is the person answering the balloon: it is over.
+    ug_balloon_dismiss(g_balloon, g_nid, tray_send);
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, 1, L"باز کردن UpdateGate");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);

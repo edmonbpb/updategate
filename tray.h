@@ -20,9 +20,11 @@ enum class tray_retry { added, waiting, exhausted };
 tray_retry tray_retry_tick();
 void tray_remove();
 bool tray_added();
-// One balloon notification through the icon. Returns false when the icon is not in
-// the notification area (the window is visible, or Explorer refused it), so the
-// caller can leave the announcement to the banner instead.
-bool tray_notify(const wchar_t* title, const wchar_t* text);
+// One balloon notification through the icon, for one alert episode. Returns false
+// when the icon is not in the notification area (the window is visible, or Explorer
+// refused it), so the caller can leave the announcement to the banner instead. The
+// balloon stays up until a new episode replaces it, the person clicks the icon, or
+// the icon is removed; the sequence itself lives in tray_balloon.h.
+bool tray_notify(long long episode, const wchar_t* title, const wchar_t* text);
 // "Open UpdateGate" and "Exit completely". The caller decides what each does.
 void tray_menu(HWND hwnd, const std::function<void()>& show_app, const std::function<void()>& exit_app);

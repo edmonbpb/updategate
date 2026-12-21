@@ -17,11 +17,18 @@ jobs:
         with:
           persist-credentials: false
 
+      # The project file is CMakeLists.txt (CMake ships with the VS image); the
+      # wrapper configures the windows-x64 preset, builds both targets with
+      # /W4 /WX and copies the images to the repository root.
+      - name: Configure the CMake project
+        shell: cmd
+        run: cmake --preset windows-x64
+
       - name: Build app and installer
         shell: cmd
         run: build_setup.bat
 
-      - name: Run the UI/ARP/confirmation harness
+      - name: Run every harness
         shell: cmd
         run: tests\build_tests.bat
 

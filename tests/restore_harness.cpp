@@ -24,7 +24,7 @@
 #include "../restore_handshake.h"
 #define ug_secure_data_dir(path) (true)
 #define wWinMain updategate_entry_unused
-#include "../updategate.cpp"
+#include "ug_app_unit.h"
 #undef wWinMain
 
 #include <cstdio>

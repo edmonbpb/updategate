@@ -3,6 +3,31 @@
 All notable changes to UpdateGate are documented here. Versions come from
 `version.h`; the format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.3.1] - 2026-12-21
+
+Internal cleanup of the audit's last three findings. No user-visible behaviour change: the gate, the
+guard, the tray, the log viewer, the installer and every exit code work exactly as in 1.3.0.
+
+### Changed
+
+- The gated items live in one table, `gated.h`'s `k_gated_items[]`: three services and four task
+  folders, each with its kind, path, service name and default start type. The block and restore
+  plans, the engine, the guard, the state writer, the Windows Update tracker, the CLI, the window and
+  the installer's `updates_gated` all read it, and the per-service arrays in `engine.h`, `state.h`
+  and `winupdate.h` take their size from `k_gated_service_count`, so a fourth service can no longer
+  fall behind the table.
+- The window and the setup wizard share `ui_common.h` (palette, rounded rectangles, labels, status
+  dots, focus rings, the dark title bar) instead of carrying a copy each.
+- The guard service's lifecycle lives in `service_ctl.h`: install, remove, stop, exists, running,
+  wait, start type and process id. The installer and the guard's own install/remove paths go through
+  it, and the recovery actions are registered and verified in that one place.
+- Handle lifetimes are RAII: `unique_handle.h` adds `ug::unique_handle`, `ug::unique_reg_key` and
+  `ug::unique_sc_handle`, used by the process capture, the window mutex, the guard's events, the
+  installer's worker thread, the process handles in the installer and the elevation launcher, the
+  registry keys and every `SC_HANDLE`.
+- Window sizes, control metrics, poll intervals and SCM timeouts are named constants instead of
+  literals scattered through the sources.
+
 ## [1.3.0] - 2026-12-21
 
 Runs the window unelevated and elevates only the operations that change the machine.

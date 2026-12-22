@@ -267,6 +267,31 @@ static void derive_model(model& m, gate_mode intent, const status_file& status,
     m.guard_running = live.guard_running;
 }
 
+// The alert strip, the clipboard report and the tray balloon make one statement:
+// the measured state has stayed partial for more enforcement passes than the
+// settling time allows. The guard keeps an episode open in status.ini until a pass
+// observes the recovery, so between the recovery and that pass the file still says
+// alert=1 while the measurement already reads blocked or allowed. Painting the strip
+// on the flag alone put "the gate is locked" and "the state is still partial" in the
+// same frame, so every alert surface asks this predicate instead: an episode is
+// visible only while the measurement it describes is partial. Pure, so the harness
+// can drive every combination of mode, flag and items without a window.
+static bool alert_visible(const model& m) { return m.alert && m.mode == gate_mode::partial; }
+
+// The one text an open episode shows, so the strip and the clipboard report cannot
+// name different items. The balloon keeps its own prefix (it is a sentence, not a
+// strip) but names the same items.
+static std::wstring alert_line(const model& m) {
+    std::wstring text = L"هشدار: وضعیت ناقص مانده — ";
+    for (size_t i = 0; i < m.alert_items.size(); i++) {
+        if (i) text += L"، ";
+        text += m.alert_items[i];
+    }
+    if (m.alert_items.empty()) text += L"دلیل نامشخص";
+    if (text.size() > k_alert_max) text = text.substr(0, k_alert_max - 3) + L"...";
+    return text;
+}
+
 static void read_model(model& m) {
     const status_file status = read_status_file();
     const long long now = ug_now_seconds();
@@ -312,7 +337,7 @@ static std::wstring signature(const model& m) {
                m.tasks_disabled, m.tasks_total, m.guard_installed ? 1 : 0, m.guard_running ? 1 : 0,
                m.clock.c_str(), m.wu.ok ? 1 : 0, (int)m.notes.size(), m.tasks_stale ? 1 : 0,
                m.medic_protected ? 1 : 0, age_min, m.autostart ? 1 : 0, m.last_pending ? 1 : 0,
-               intervention_hash, m.alert ? 1 : 0, m.alert_since, alert_hash,
+               intervention_hash, alert_visible(m) ? 1 : 0, m.alert_since, alert_hash,
                (int)g_pending.p);
     return buf;
 }
@@ -376,6 +401,12 @@ static geometry layout(float w, float h, bool banner = false) {
     geo.notes = RectF(pad, 522 + shift, card_w, notes_h);
     return geo;
 }
+
+// The layout the window paints, derived from the model the same way the strip is:
+// the banner's reserved height follows alert_visible, so a stale episode cannot
+// shift the cards for a strip that is not drawn. Pure, so the harness can assert
+// the geometry for every combination of mode and flag.
+static geometry layout_for(float w, float h, const model& m) { return layout(w, h, alert_visible(m)); }
 
 static RectF control_rect(const geometry& geo, int id) {
     switch (id) {
@@ -497,14 +528,7 @@ static std::wstring status_text(const model& m) {
                              m.mode == gate_mode::allowed ? L"آزاد" : L"ناقص";
     std::wstring out = L"UpdateGate — وضعیت\r\n";
     out += L"حالت: " + std::wstring(mode_fa) + L"\r\n";
-    if (m.alert) {
-        out += L"هشدار: وضعیت ناقص مانده — ";
-        for (size_t i = 0; i < m.alert_items.size(); i++) {
-            if (i) out += L"، ";
-            out += m.alert_items[i];
-        }
-        out += L"\r\n";
-    }
+    if (alert_visible(m)) out += alert_line(m) + L"\r\n";
     const svc_state* rows[k_gated_service_count] = {&m.wu, &m.uso, &m.medic};
     for (int i = 0; i < k_gated_service_count; i++) {
         out += std::wstring(gated_service(i)) + L": " + start_phrase(*rows[i]) + L" / " + state_phrase(*rows[i]);
@@ -529,7 +553,7 @@ static void draw(Graphics& g, float w, float h, const model& m, int hover, int f
 
     float pad = w < k_narrow_w ? 20.0f : 28.0f;
     float card_w = w - pad * 2;
-    geometry geo = layout(w, h, m.alert);
+    geometry geo = layout_for(w, h, m);
     bool locked = m.mode == gate_mode::blocked;
     bool open = m.mode == gate_mode::allowed;
 
@@ -548,22 +572,16 @@ static void draw(Graphics& g, float w, float h, const model& m, int hover, int f
     Color hero_color = locked ? k_red : open ? k_green : k_amber;
     label(g, hero_title, R(pad + 24, geo.hero.Y + 22, card_w - 48, 32), 20, hero_color, true, true);
     label(g, hero_body, R(pad + 24, geo.hero.Y + 62, card_w - 48, 20), 12, k_sub, false, true);
-    if (m.alert) {
+    if (alert_visible(m)) {
         // The alert banner: the measured state has stayed partial for more passes
         // than the settling time allows, and this names what is still wrong. It sits
         // inside the hero card so it cannot cover a control, and the layout reserves
-        // its height.
+        // its height. The predicate is the same one the layout asks, so the strip and
+        // the reserved height can never disagree with the hero above them.
         RectF strip = R(pad + 16, geo.hero.Y + 84, card_w - 32, 26);
         fill_round(g, strip, 8 * g_scale, k_amber_soft, k_amber);
-        std::wstring text = L"هشدار: وضعیت ناقص مانده — ";
-        for (size_t i = 0; i < m.alert_items.size(); i++) {
-            if (i) text += L"، ";
-            text += m.alert_items[i];
-        }
-        if (m.alert_items.empty()) text += L"دلیل نامشخص";
-        if (text.size() > k_alert_max) text = text.substr(0, k_alert_max - 3) + L"...";
-        label(g, text, RectF(strip.X + S(10), strip.Y + S(4), strip.Width - S(20), S(18)), 11, k_amber, true,
-              true, StringAlignmentFar);
+        label(g, alert_line(m), RectF(strip.X + S(10), strip.Y + S(4), strip.Width - S(20), S(18)), 11, k_amber,
+              true, true, StringAlignmentFar);
     }
 
     auto button = [&](const RectF& lr, const std::wstring& text, const Color& fill, int id) {
@@ -779,7 +797,7 @@ static void tip_sync(HWND hwnd, bool add) {
     if (!g_tip) return;
     RECT client = {};
     GetClientRect(hwnd, &client);
-    ui::geometry geo = ui::layout((float)client.right / g_scale, (float)client.bottom / g_scale, g_model.alert);
+    ui::geometry geo = ui::layout_for((float)client.right / g_scale, (float)client.bottom / g_scale, g_model);
     TOOLINFOW ti = {};
     ti.cbSize = sizeof(ti);
     ti.uFlags = TTF_SUBCLASS;
@@ -1008,6 +1026,19 @@ static void alert_poll(HWND hwnd) {
         partial_alert_mark_announced(status.alert_since);
         return;
     }
+    // The balloon is the strip's statement in the notification area, so it obeys the
+    // same rule: an episode the measurement has already left behind is not announced.
+    // The guard keeps the episode open until its next pass sees the recovery, and a
+    // balloon for a state that has recovered would be the same contradiction the
+    // window used to paint. The decision is made once per episode, like the balloon
+    // itself, so a stale episode costs one measurement rather than one every poll.
+    ui::model probe;
+    ui::read_model(probe);
+    if (!ui::alert_visible(probe)) {
+        announced = status.alert_since;
+        partial_alert_mark_announced(status.alert_since);
+        return;
+    }
     std::wstring text = L"وضعیت ناقص مانده: ";
     for (size_t i = 0; i < status.alert_items.size(); i++) {
         if (i) text += L"، ";
@@ -1049,7 +1080,7 @@ static int hit_test_at(HWND hwnd, LPARAM lp) {
     GetClientRect(hwnd, &client);
     float x = (float)GET_X_LPARAM(lp) / g_scale;
     float y = (float)GET_Y_LPARAM(lp) / g_scale;
-    return ui::hit_test(ui::layout((float)client.right / g_scale, (float)client.bottom / g_scale, g_model.alert), x, y);
+    return ui::hit_test(ui::layout_for((float)client.right / g_scale, (float)client.bottom / g_scale, g_model), x, y);
 }
 
 static LRESULT WINAPI ui_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {

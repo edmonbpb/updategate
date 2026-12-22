@@ -2,6 +2,7 @@
 // state machine and asserts the resized layout stays inside the client area at
 // the minimum size, then renders the real draw() to PNG off-screen.
 #include <cstdio>
+#include <cstring>
 #include <vector>
 #include <string>
 #include <windows.h>
@@ -165,6 +166,151 @@ static void status_text_check() {
     check(ui::tasks_line(m).find(L"23") != std::wstring::npos, "task line counts the disabled tasks");
 }
 
+// The alert strip is a statement about the measurement, so the harness renders the
+// real draw() for every combination the model can be in and compares the frame with
+// the same model without an episode: the strip may change the frame only when the
+// predicate says it is visible. This is the photographed contradiction as a test:
+// blocked + alert=1 must paint exactly the frame blocked without an episode paints.
+static std::vector<BYTE> render_pixels(const ui::model& m, float w, float h, float scale) {
+    g_scale = scale;
+    const int pw = (int)(w * scale);
+    const int ph = (int)(h * scale);
+    Bitmap bmp(pw, ph, PixelFormat32bppARGB);
+    Graphics g(&bmp);
+    ui::draw(g, w, h, m, 0, 0, ug_confirm_action::none);
+    Rect rc(0, 0, pw, ph);
+    BitmapData data = {};
+    std::vector<BYTE> out;
+    if (bmp.LockBits(&rc, ImageLockModeRead, PixelFormat32bppARGB, &data) != Status::Ok) return out;
+    out.resize((size_t)data.Stride * (size_t)ph);
+    for (int y = 0; y < ph; y++)
+        memcpy(out.data() + (size_t)y * (size_t)data.Stride,
+               (const BYTE*)data.Scan0 + (size_t)y * (size_t)data.Stride, (size_t)data.Stride);
+    bmp.UnlockBits(&data);
+    return out;
+}
+
+static size_t differing_bytes(const std::vector<BYTE>& a, const std::vector<BYTE>& b) {
+    if (a.empty() || a.size() != b.size()) return (size_t)-1;
+    size_t n = 0;
+    for (size_t i = 0; i < a.size(); i++)
+        if (a[i] != b[i]) n++;
+    return n;
+}
+
+static void alert_visibility() {
+    std::printf("-- alert strip visibility\n");
+    const float w = 720, h = 660, scale = 1.0f;
+    const long long now = ug_now_seconds();
+
+    // The episode the guard publishes, and the measurement that has already left it
+    // behind: status.ini still says alert=1 while the services and tasks measure
+    // blocked. This is the state the owner photographed.
+    status_file blocked_status;
+    blocked_status.present = true;
+    blocked_status.modified_at = now;
+    blocked_status.starts_known[0] = blocked_status.starts_known[1] = blocked_status.starts_known[2] = true;
+    blocked_status.starts[0] = blocked_status.starts[1] = blocked_status.starts[2] = SERVICE_DISABLED;
+    blocked_status.counters.present = true;
+    blocked_status.counters.disabled = 10;
+    blocked_status.counters.total = 10;
+    blocked_status.counters.measured_at = now;
+    blocked_status.counters.stale = false;
+    blocked_status.alert = true;
+    blocked_status.alert_since = 1000;
+    blocked_status.alert_items.push_back(L"tasks");
+
+    scm_snapshot guard_only;
+    guard_only.queried = true;
+    guard_only.guard_installed = true;
+    guard_only.guard_running = true;
+
+    status_file partial_status = blocked_status;
+    partial_status.counters.disabled = 4;
+
+    ui::model before, during, after;
+    ui::derive_model(before, gate_mode::blocked, blocked_status, guard_only, true, now);
+    ui::derive_model(during, gate_mode::blocked, partial_status, guard_only, true, now);
+    ui::derive_model(after, gate_mode::blocked, blocked_status, guard_only, true, now);
+    check(before.mode == gate_mode::blocked && before.alert,
+          "transition: the episode is open while the gate measures blocked");
+    check(!ui::alert_visible(before), "transition: blocked with an open episode shows no strip");
+    check(during.mode == gate_mode::partial && ui::alert_visible(during),
+          "transition: the partial measurement shows the strip");
+    check(during.alert_items.size() == 1 && during.alert_items[0] == L"tasks",
+          "transition: the strip names the items the guard published");
+    check(after.mode == gate_mode::blocked && after.alert,
+          "transition: the episode is still open after the measurement recovered");
+    check(!ui::alert_visible(after), "transition: the recovered measurement hides the strip without the guard");
+    check(ui::layout_for(w, h, before).hero.Height == 98 && ui::layout_for(w, h, during).hero.Height == 118 &&
+              ui::layout_for(w, h, after).hero.Height == 98,
+          "transition: the layout follows the strip in and out");
+    check(ui::layout_for(w, h, before).block.Y == 184 && ui::layout_for(w, h, during).block.Y == 204 &&
+              ui::layout_for(w, h, after).block.Y == 184,
+          "transition: the cards move down only for the pass that shows the strip");
+
+    // Every combination of mode, flag, items and counter freshness. The frame may
+    // differ from the same model without an episode only when the predicate is true,
+    // so the hero, the strip and the notes cannot contradict each other.
+    const gate_mode modes[] = {gate_mode::blocked, gate_mode::partial, gate_mode::allowed};
+    int combinations = 0;
+    int painted = 0;
+    for (int mi = 0; mi < 3; mi++) {
+        for (int alert = 0; alert < 2; alert++) {
+            for (int items = 0; items < 2; items++) {
+                for (int stale = 0; stale < 2; stale++) {
+                    ui::model m = sample_model();
+                    m.mode = modes[mi];
+                    m.intent = modes[mi];
+                    // A coherent machine per mode: the strip is the only thing that
+                    // changes between the two frames being compared.
+                    const bool open = modes[mi] == gate_mode::allowed;
+                    m.wu.start = open ? SERVICE_DEMAND_START : SERVICE_DISABLED;
+                    m.uso.start = open ? SERVICE_DEMAND_START : SERVICE_DISABLED;
+                    m.medic.start = SERVICE_DISABLED;
+                    m.tasks_disabled = open ? 0 : modes[mi] == gate_mode::partial ? 4 : 23;
+                    m.tasks_total = 23;
+                    m.tasks_stale = stale != 0;
+                    m.tasks_fresh = stale == 0;
+                    m.tasks_measured_at = now;
+                    m.alert = alert != 0;
+                    m.alert_since = alert ? 1000 : 0;
+                    if (items) m.alert_items.push_back(L"tasks");
+                    ui::model quiet = m;
+                    quiet.alert = false;
+                    quiet.alert_since = 0;
+                    quiet.alert_items.clear();
+                    const size_t diff = differing_bytes(render_pixels(m, w, h, scale), render_pixels(quiet, w, h, scale));
+                    const bool visible = ui::alert_visible(m);
+                    combinations++;
+                    if (visible) painted++;
+                    check(visible == (alert != 0 && modes[mi] == gate_mode::partial),
+                          "the strip is visible for the mode and the flag, nothing else");
+                    check(visible ? diff > 0 : diff == 0,
+                          "the frame carries the strip exactly when the predicate says it does");
+                }
+            }
+        }
+    }
+    check(combinations == 24 && painted == 4, "all 24 combinations rendered, and four of them show the strip");
+
+    // The strip text and the clipboard report are one line, so they cannot name
+    // different items; an episode without items still says something.
+    ui::model named = during;
+    check(ui::alert_line(named).find(L"tasks") != std::wstring::npos, "the strip names the published items");
+    check(ui::status_text(named).find(ui::alert_line(named)) != std::wstring::npos,
+          "the clipboard report carries the same line the strip shows");
+    ui::model unnamed = during;
+    unnamed.alert_items.clear();
+    check(ui::alert_line(unnamed).find(L"دلیل نامشخص") != std::wstring::npos,
+          "an episode without items still says the reason is unknown");
+    status_file no_since = partial_status;
+    no_since.alert_since = 0;
+    ui::model without;
+    ui::derive_model(without, gate_mode::blocked, no_since, guard_only, true, now);
+    check(!without.alert && !ui::alert_visible(without), "an episode without a start time is not an episode");
+}
+
 static void render(float w, float h, float scale, int focus, int hover, const wchar_t* path) {
     g_scale = scale;
     int pw = (int)(w * scale);
@@ -197,6 +343,7 @@ int main() {
 
     focus_machine();
     status_text_check();
+    alert_visibility();
 
     render(720, 660, 1.25f, ui::id_block, 0, L"app-design.png");
     render(ui::k_min_w, ui::k_min_h, 1.0f, ui::id_log, ui::id_guard, L"app-min.png");

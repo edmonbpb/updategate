@@ -351,10 +351,14 @@ The guard runs the same executable with `--svc`, registered as:
 * **A partial state that outlives its settling time is announced.** When the measured state stays
   `partial` for more than two enforcement passes (about 90 seconds), the guard opens one alert
   episode: one `intervention kind=partial-alert` line in `guard.log`, a banner in the window naming
-  the items, and one tray notification when the window is in the tray. The episode closes when a
-  measurement is complete again, so a condition that persists for hours is still one line and one
-  notification. The notification needs the window process running, because it owns the tray icon;
-  with the window closed completely, the banner and the log line are what remain.
+  the items, and one tray notification when the window is in the tray. The banner and the
+  notification follow the measurement, not the flag: the guard keeps the episode open until its next
+  pass sees the recovery, so for those few seconds `status.ini` still says `alert=1` while the
+  machine already measures `blocked` or `allowed`, and the window shows the alert only while the mode
+  it paints is `partial`. The episode closes when a measurement is complete again, so a condition
+  that persists for hours is still one line and one notification. The notification needs the window
+  process running, because it owns the tray icon; with the window closed completely, the banner and
+  the log line are what remain.
 * **The protected items need the guard.** Windows refuses the Update Orchestrator tasks and the
   Medic service to an administrator token. With the guard installed, `--allow` hands the restore to
   it and waits for the verdict; without it, the command restores what an administrator can and lists

@@ -3,6 +3,28 @@
 All notable changes to UpdateGate are documented here. Versions come from
 `version.h`; the format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.3.2] - 2026-12-22
+
+The amber strip follows the measurement, not the flag.
+
+The guard keeps an alert episode open until a pass observes the recovery, so after a block the
+file still says `alert=1` for up to one guard pass while the gate already measures blocked. The
+window drew the strip on that flag alone, and a 5 s refresh painted "the gate is locked" and
+"the state is still partial" in the same frame.
+
+### Fixed
+
+- `ui::alert_visible(model)` - the flag and the measured mode together - is the one rule every
+  alert surface asks: the strip, the height the layout reserves for it, the clipboard report, the
+  repaint signature, the tooltip and hit-test layout and the tray balloon. `ui::alert_line(model)`
+  is the one text, so the strip and the report cannot name different items.
+- The tray balloon asks the same rule once per episode, so a stale episode costs one measurement
+  instead of one per fifteen-second poll.
+- `test_ui` renders the real `draw()` for all 24 combinations of mode, flag, items and counter
+  freshness and compares each frame byte-for-byte with the same model without an episode: the frame
+  may differ only while the predicate is true. The 1.3.1 rule fails exactly the eight combinations
+  whose mode is not `partial`.
+
 ## [1.3.1] - 2026-12-21
 
 Internal cleanup of the audit's last three findings. No user-visible behaviour change: the gate, the
